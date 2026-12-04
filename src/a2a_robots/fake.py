@@ -4,7 +4,7 @@ cancel and timeouts can be exercised without hardware."""
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
 from .backend import HandState, MotionOutcome, RobotBackend
 from .limits import ControllerLimits
@@ -28,6 +28,7 @@ class FakeBackend(RobotBackend):
         path_check: PathCheck = PathCheck.NONE,
         controller_limits: ControllerLimits | None = None,
         safety_state: SafetyState | None = None,
+        configuration: Mapping[str, str] | None = None,
     ) -> None:
         """``reachable_objects`` names hands with an object to grasp;
         ``slipping`` names hands whose grasp slips."""
@@ -41,9 +42,16 @@ class FakeBackend(RobotBackend):
         self._path_check = path_check
         self._controller_limits = controller_limits
         self.current_safety_state = safety_state
+        configs = dict(configuration or {})
+        unknown_config_hands = set(configs) - self._hands
+        if unknown_config_hands:
+            raise ValueError(f"unknown hand(s) in configuration: {sorted(unknown_config_hands)}")
         self._lock = threading.Lock()
         self._state = {
-            hand: HandState(Pose(frame, (0.3, 0.2 * (i - 0.5), 0.1), _IDENTITY))
+            hand: HandState(
+                Pose(frame, (0.3, 0.2 * (i - 0.5), 0.1), _IDENTITY),
+                configuration=configs.get(hand),
+            )
             for i, hand in enumerate(names)
         }
         self.hold_calls = 0
@@ -72,7 +80,10 @@ class FakeBackend(RobotBackend):
 
     def observe(self) -> dict[str, HandState]:
         with self._lock:
-            return {h: HandState(s.pose, dict(s.contact), s.held) for h, s in self._state.items()}
+            return {
+                h: HandState(s.pose, dict(s.contact), s.held, s.configuration)
+                for h, s in self._state.items()
+            }
 
     def move_to(self, hand: str, target: Pose, stop: threading.Event) -> MotionOutcome:
         return self._move_segment(hand, target, stop, step_time_s=self._step_time_s)

@@ -24,6 +24,7 @@ class HandState:
     pose: Pose
     contact: dict[str, float] = field(default_factory=dict)
     held: bool = False
+    configuration: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,7 +74,8 @@ class RobotBackend(ABC):
         """Current state of every hand. Must be safe to call during motion."""
 
     @abstractmethod
-    def move_to(self, hand: str, target: Pose, stop: threading.Event) -> MotionOutcome: ...
+    def move_to(self, hand: str, target: Pose, stop: threading.Event) -> MotionOutcome:
+        """Validate reach, singularity, configuration continuity, and path safety, then move."""
 
     def move_path(
         self,
@@ -84,7 +86,11 @@ class RobotBackend(ABC):
         blend_radius_m: float = 0.0,
         speed_scale: float = 1.0,
     ) -> MotionOutcome:
-        """Validate and execute a full waypoint path. Override when supporting ``MOVE_PATH``."""
+        """Validate and execute a full waypoint path. Override when supporting ``MOVE_PATH``.
+
+        Must pre-validate reach, joint limits, singularity avoidance, configuration
+        continuity, workspace/zones, and collisions across every segment before moving.
+        """
         raise NotImplementedError(f"{type(self).__name__} does not support move_path")
 
     @abstractmethod

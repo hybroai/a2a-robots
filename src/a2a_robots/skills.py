@@ -39,6 +39,8 @@ class FailureCode(StrEnum):
     TIMEOUT = "timeout"
     SLIPPED = "slipped"
     UNREACHABLE = "unreachable"
+    SINGULARITY = "singularity"
+    CONFIGURATION_CHANGE = "configuration_change"
     COLLISION = "collision"
     NOT_SETTLED = "not_settled"
     SAFETY_STOPPED = "safety_stopped"
@@ -129,11 +131,14 @@ class SkillResult:
     final_pose: dict[str, Any] = field(default_factory=dict)
     contact: dict[str, Any] = field(default_factory=dict)
     held: dict[str, bool] = field(default_factory=dict)
+    configuration: dict[str, str] | None = None
     limits: dict[str, float | int] | None = None
     safety: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
+        if data["configuration"] is None:
+            del data["configuration"]
         if data["limits"] is None:
             del data["limits"]
         if data["safety"] is None:

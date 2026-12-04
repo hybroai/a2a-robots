@@ -83,6 +83,7 @@ class LeRobotArmBackend(RobotBackend):
         orientation_tolerance_rad: float = 0.05,
         max_speed_rad_s: float = 0.25,
         max_joint_delta_rad: float = 1.0,
+        min_singular_value: float | None = 1e-3,
         min_gripper_steps: int = 5,
         contact_stall_s: float = 0.1,
         grasp_settle_s: float = 0.2,
@@ -108,6 +109,8 @@ class LeRobotArmBackend(RobotBackend):
             raise ValueError("max_speed_rad_s must be positive")
         if max_joint_delta_rad <= 0.0:
             raise ValueError("max_joint_delta_rad must be positive")
+        if min_singular_value is not None and min_singular_value <= 0.0:
+            raise ValueError("min_singular_value must be positive")
         if contact_stall_s <= 0.0:
             raise ValueError("contact_stall_s must be positive")
         if grasp_settle_s <= contact_stall_s:
@@ -188,6 +191,7 @@ class LeRobotArmBackend(RobotBackend):
                 frame=frame,
                 max_speed_rad_s=max_speed_rad_s,
                 max_joint_delta_rad=max_joint_delta_rad,
+                min_singular_value=min_singular_value,
                 position_tolerance_m=position_tolerance_m,
                 orientation_tolerance_rad=orientation_tolerance_rad,
             )
