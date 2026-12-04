@@ -54,13 +54,29 @@ class MujocoPlanner(Planner):
         max_speed_m_s: float = 0.05,
         max_speed_rad_s: float = 0.5,
         penetration_m: float = 1e-3,
+        max_joint_delta_rad: float | None = 1.0,
+        min_singular_value: float | None = 1e-2,
+        cartesian_check_step_m: float = 0.05,
+        cartesian_check_step_rad: float = 0.2,
         limits: SafetyLimits | None = None,
     ) -> None:
         """``max_speed_*`` cap slide and hinge joint speeds along the path.
-        A contact deeper than ``penetration_m`` counts as a collision."""
+        A contact deeper than ``penetration_m`` counts as a collision.
+        ``max_joint_delta_rad`` rejects per-substep hinge jumps (configuration flips),
+        and ``min_singular_value`` rejects paths passing near kinematic singularities."""
+        if max_joint_delta_rad is not None and max_joint_delta_rad <= 0.0:
+            raise ValueError("max_joint_delta_rad must be positive")
+        if min_singular_value is not None and min_singular_value <= 0.0:
+            raise ValueError("min_singular_value must be positive")
+        if cartesian_check_step_m <= 0.0 or cartesian_check_step_rad <= 0.0:
+            raise ValueError("cartesian_check_step_m and cartesian_check_step_rad must be positive")
         self._model = model
         self._data = mujoco.MjData(model)
         self._penetration = penetration_m
+        self._max_joint_delta_rad = max_joint_delta_rad
+        self._min_singular_value = min_singular_value
+        self._cartesian_check_step_m = cartesian_check_step_m
+        self._cartesian_check_step_rad = cartesian_check_step_rad
         self._limits = limits
         self._chains = {
             hand: self._index(chain, max_speed_m_s, max_speed_rad_s)
@@ -105,17 +121,68 @@ class MujocoPlanner(Planner):
         data = self._data
         q0 = np.array([start[name] for name in chain.joints], dtype=float)
         data.qpos[chain.qpos] = q0
+        mujoco.mj_kinematics(self._model, data)
+        mujoco.mj_comPos(self._model, data)
+        start_frame = waypoints[0].frame
+        prev_pose = self._body_pose(chain, start_frame)
+        sigma_start = self._sigma_min(chain) if self._min_singular_value is not None else None
+        escaped = (
+            sigma_start is None
+            or self._min_singular_value is None
+            or sigma_start >= self._min_singular_value
+        )
 
         goals: list[np.ndarray] = []
+        prev_q = q0.copy()
         for index, waypoint in enumerate(waypoints):
-            goal = self._solve(chain, waypoint)
-            if goal is None:
-                prefix = f"waypoint {index}: " if len(waypoints) > 1 else ""
-                raise PlanError(
-                    FailureCode.UNREACHABLE, f"{prefix}no joint solution reaches the target"
-                )
-            goals.append(goal)
-            data.qpos[chain.qpos] = goal
+            prefix = f"waypoint {index}: " if len(waypoints) > 1 else ""
+            samples = _sample_segment(
+                prev_pose,
+                waypoint,
+                self._cartesian_check_step_m,
+                self._cartesian_check_step_rad,
+            )
+            sample_q = prev_q
+            for sample_idx, sample_pose in enumerate(samples):
+                is_final_goal = index == len(waypoints) - 1 and sample_idx == len(samples) - 1
+                data.qpos[chain.qpos] = sample_q
+                solved, pos_err = self._solve(chain, sample_pose)
+                if solved is None:
+                    if (
+                        self._min_singular_value is not None
+                        and pos_err < 0.02
+                        and self._sigma_min(chain) < self._min_singular_value
+                    ):
+                        raise PlanError(
+                            FailureCode.SINGULARITY,
+                            f"{prefix}path stalls near a kinematic singularity",
+                        )
+                    raise PlanError(
+                        FailureCode.UNREACHABLE, f"{prefix}no joint solution reaches the target"
+                    )
+                if self._max_joint_delta_rad is not None and np.any(~chain.slide):
+                    hinge_delta = float(
+                        np.max(np.abs(solved[~chain.slide] - sample_q[~chain.slide]))
+                    )
+                    if hinge_delta > self._max_joint_delta_rad:
+                        raise PlanError(
+                            FailureCode.CONFIGURATION_CHANGE,
+                            f"{prefix}path requires a configuration change "
+                            f"(joint step {hinge_delta:.3f} rad exceeds "
+                            f"max_joint_delta_rad {self._max_joint_delta_rad})",
+                        )
+                if self._min_singular_value is not None and sigma_start is not None:
+                    data.qpos[chain.qpos] = solved
+                    mujoco.mj_kinematics(self._model, data)
+                    mujoco.mj_comPos(self._model, data)
+                    sigma = self._sigma_min(chain)
+                    escaped = self._check_singularity(
+                        sigma, sigma_start, escaped, is_final_goal, prefix
+                    )
+                sample_q = solved
+            goals.append(sample_q)
+            prev_q = sample_q
+            prev_pose = waypoint
 
         speeds = self._effective_speeds(chain, speed_scale)
         segments: list[list[tuple[float, ...]]] = []
@@ -127,7 +194,12 @@ class MujocoPlanner(Planner):
 
         data.qpos[chain.qpos] = q0
         touching = self._contacts(chain, depth=0.0)
-        for point in points:
+        traj_escaped = (
+            sigma_start is None
+            or self._min_singular_value is None
+            or sigma_start >= self._min_singular_value
+        )
+        for point_idx, point in enumerate(points):
             data.qpos[chain.qpos] = point
             hit = self._contacts(chain, depth=self._penetration) - touching
             if hit:
@@ -140,7 +212,57 @@ class MujocoPlanner(Planner):
                     raise PlanError(
                         refusal[0], f"planned trajectory leaves safe workspace: {refusal[1]}"
                     )
+            if self._min_singular_value is not None and sigma_start is not None:
+                mujoco.mj_comPos(self._model, data)
+                sigma = self._sigma_min(chain)
+                traj_escaped = self._check_singularity(
+                    sigma, sigma_start, traj_escaped, point_idx == len(points) - 1, ""
+                )
         return JointTrajectory(chain.joints, tuple(points), dt)
+
+    def _check_singularity(
+        self,
+        sigma: float,
+        sigma_start: float,
+        escaped: bool,
+        is_final: bool,
+        prefix: str,
+    ) -> bool:
+        threshold = self._min_singular_value
+        assert threshold is not None
+        if escaped:
+            if sigma < threshold:
+                raise PlanError(
+                    FailureCode.SINGULARITY,
+                    f"{prefix}path passes too close to a kinematic singularity "
+                    f"(min singular value {sigma:.4f} < {threshold})",
+                )
+            return True
+        if sigma < sigma_start - 1e-6:
+            raise PlanError(
+                FailureCode.SINGULARITY,
+                f"{prefix}path moves deeper into a kinematic singularity "
+                f"(min singular value {sigma:.4f} < {sigma_start:.4f})",
+            )
+        if sigma >= threshold:
+            return True
+        if is_final and sigma <= sigma_start + 1e-6:
+            raise PlanError(
+                FailureCode.SINGULARITY,
+                f"{prefix}target remains near a kinematic singularity "
+                f"(min singular value {sigma:.4f} < {threshold})",
+            )
+        return False
+
+    def _jacobian(self, chain: _Chain) -> np.ndarray:
+        jacp = np.zeros((3, self._model.nv))
+        jacr = np.zeros((3, self._model.nv))
+        mujoco.mj_jacBody(self._model, self._data, jacp, jacr, chain.body)
+        return np.vstack((jacp, jacr))[:, chain.dofs]
+
+    def _sigma_min(self, chain: _Chain) -> float:
+        jac = self._jacobian(chain)
+        return float(np.linalg.svd(jac, compute_uv=False)[-1])
 
     def _effective_speeds(self, chain: _Chain, speed_scale: float) -> np.ndarray:
         speeds = chain.max_speeds.copy()
@@ -161,26 +283,28 @@ class MujocoPlanner(Planner):
         orientation = tuple(float(v) for v in (quat if quat[0] >= 0 else -quat))
         return Pose(frame, position, orientation)
 
-    def _solve(self, chain: _Chain, target: Pose) -> np.ndarray | None:
+    def _solve(self, chain: _Chain, target: Pose) -> tuple[np.ndarray | None, float]:
         """Joint values that put the chain body at ``target`` (damped least squares)."""
         m, data = self._model, self._data
         goal_pos = np.asarray(target.position, dtype=float)
         goal_quat = np.asarray(target.orientation, dtype=float)
-        jacp = np.zeros((3, m.nv))
-        jacr = np.zeros((3, m.nv))
         error = np.zeros(6)
+        pos_err = math.inf
         for _ in range(100):
             mujoco.mj_kinematics(m, data)
             mujoco.mj_comPos(m, data)
             error[:3] = goal_pos - data.xpos[chain.body]
             mujoco.mju_subQuat(error[3:], goal_quat, data.xquat[chain.body])
-            if np.linalg.norm(error[:3]) < 1e-5 and np.linalg.norm(error[3:]) < 1e-5:
-                return data.qpos[chain.qpos].copy()
-            mujoco.mj_jacBody(m, data, jacp, jacr, chain.body)
-            jac = np.vstack((jacp, jacr))[:, chain.dofs]
+            pos_err = float(np.linalg.norm(error[:3]))
+            if pos_err < 1e-5 and float(np.linalg.norm(error[3:])) < 1e-5:
+                return data.qpos[chain.qpos].copy(), pos_err
+            jac = self._jacobian(chain)
             step = jac.T @ np.linalg.solve(jac @ jac.T + 1e-6 * np.eye(6), error)
             data.qpos[chain.qpos] = np.clip(data.qpos[chain.qpos] + step, chain.lower, chain.upper)
-        return None
+        mujoco.mj_kinematics(m, data)
+        mujoco.mj_comPos(m, data)
+        pos_err = float(np.linalg.norm(goal_pos - data.xpos[chain.body]))
+        return None, pos_err
 
     def _contacts(self, chain: _Chain, depth: float) -> set[int]:
         """Geoms outside the hand that it touches deeper than ``depth``."""
@@ -275,6 +399,47 @@ def _blend_segments(
         pos = pos + delta
         points.append(tuple(float(v) for v in pos))
     return points
+
+
+def _quat_angle(
+    a: tuple[float, float, float, float], b: tuple[float, float, float, float]
+) -> float:
+    dot = abs(sum(x * y for x, y in zip(a, b, strict=True)))
+    return 2.0 * math.acos(min(1.0, dot))
+
+
+def _slerp(
+    a: tuple[float, float, float, float], b: tuple[float, float, float, float], t: float
+) -> tuple[float, float, float, float]:
+    q1 = np.asarray(a, dtype=float)
+    q2 = np.asarray(b, dtype=float)
+    dot = float(np.dot(q1, q2))
+    if dot < 0.0:
+        q2 = -q2
+        dot = -dot
+    if dot > 0.9995:
+        out = q1 + t * (q2 - q1)
+    else:
+        theta = math.acos(min(1.0, dot))
+        sin_theta = math.sin(theta)
+        out = (math.sin((1.0 - t) * theta) * q1 + math.sin(t * theta) * q2) / sin_theta
+    out = out / np.linalg.norm(out)
+    if out[0] < 0.0:
+        out = -out
+    return tuple(float(v) for v in out)  # type: ignore[return-value]
+
+
+def _sample_segment(start: Pose, end: Pose, step_m: float, step_rad: float) -> list[Pose]:
+    dist = math.dist(start.position, end.position)
+    angle = _quat_angle(start.orientation, end.orientation)
+    steps = max(1, math.ceil(dist / step_m), math.ceil(angle / step_rad))
+    samples: list[Pose] = []
+    for i in range(1, steps + 1):
+        t = i / steps
+        pos = tuple(a + (b - a) * t for a, b in zip(start.position, end.position, strict=True))
+        ori = end.orientation if i == steps else _slerp(start.orientation, end.orientation, t)
+        samples.append(Pose(end.frame, pos, ori))  # type: ignore[arg-type]
+    return samples
 
 
 def _id(model: mujoco.MjModel, kind: mujoco.mjtObj, name: str) -> int:

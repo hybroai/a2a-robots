@@ -103,8 +103,8 @@ def test_plan_rejects_large_joint_step():
 
     with pytest.raises(PlanError) as exc_info:
         planner.plan("right", start, target, 0.02)
-    assert exc_info.value.failure_code is FailureCode.UNREACHABLE
-    assert "joint step" in exc_info.value.detail
+    assert exc_info.value.failure_code is FailureCode.CONFIGURATION_CHANGE
+    assert "configuration change" in exc_info.value.detail
 
 
 def test_plan_applies_base_transform_for_bimanual():
@@ -274,3 +274,44 @@ def test_planner_checks_intermediate_ee_poses_against_configured_limits():
         planner.plan("right", start, target, 0.02)
     assert exc_info.value.failure_code is FailureCode.OUT_OF_WORKSPACE
     assert "mid_barrier" in exc_info.value.detail
+
+
+def test_planner_rejects_near_singularity_and_allows_escape():
+    robot = FakeLeRobot(bimanual=False, dof=5)
+    spec = robot.arms["right"]
+    # Threshold above the fully extended elbow's min singular value, below bent elbow's.
+    planner = LeRobotKinematicsPlanner(
+        robot.arms, solvers=robot.kinematics, min_singular_value=0.12
+    )
+    bent_q = [0.0, -0.35, 0.70, 0.20, 0.0]
+    straight_q = [0.0, 0.0, 0.0, 0.0, 0.0]
+
+    # Stub IK to land exactly on the straight-arm singularity from a bent start.
+    straight_pose = planner.forward_pose("right", straight_q)
+    orig_ik = robot.kinematics["right"].inverse_kinematics
+
+    robot.kinematics["right"].inverse_kinematics = (  # type: ignore[method-assign]
+        lambda q0, target_matrix, **kw: list(straight_q)
+    )
+    with pytest.raises(PlanError) as exc_info:
+        planner.plan(
+            "right",
+            dict(zip(spec.arm_joints, bent_q, strict=True)),
+            straight_pose,
+            0.02,
+        )
+    assert exc_info.value.failure_code is FailureCode.SINGULARITY
+
+    # Escaping from the straight-arm singularity back to the bent posture succeeds.
+    bent_pose = planner.forward_pose("right", bent_q)
+    robot.kinematics["right"].inverse_kinematics = (  # type: ignore[method-assign]
+        lambda q0, target_matrix, **kw: list(bent_q)
+    )
+    traj = planner.plan(
+        "right",
+        dict(zip(spec.arm_joints, straight_q, strict=True)),
+        bent_pose,
+        0.02,
+    )
+    assert traj.points
+    robot.kinematics["right"].inverse_kinematics = orig_ik  # type: ignore[method-assign]

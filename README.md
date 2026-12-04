@@ -27,7 +27,7 @@ Requests are JSON, sent as a text part or a data part:
 | --- | --- | --- |
 | `observe` | none | Read only. Always allowed, even during motion. |
 | `move_to` | `hand`, `pose` | `frame`, `units` (`"m"`) and a unit quaternion are required. |
-| `move_path` | `hand`, `waypoints`, optional `blend_radius_m`, `speed_scale` | Advertised by backends that support full-path validation and execution. Every segment is validated for reach, safe zones, and collision before anything moves. |
+| `move_path` | `hand`, `waypoints`, optional `blend_radius_m`, `speed_scale` | Advertised by backends that support full-path validation and execution. Every segment is validated for reach, singularities, configuration continuity, safe zones, and collision before anything moves. |
 | `open` | `hand` | Advertised when the robot has a gripper. |
 | `close` | `hand` | `held` reports whether something is now held. Advertised when the robot has a gripper. |
 | `stop` | none | Stops motion now and freezes every hand. Always allowed. |
@@ -48,7 +48,9 @@ A skill that ran but did not succeed, or was refused before moving, is a complet
 | `path_too_long` | `move_path` exceeds `max_waypoints` or `max_path_length_m`. Nothing moved; the result includes the path limits. |
 | `out_of_workspace` | Target pose, waypoint, or planned path exits the workspace box or violates a keep-out zone / safety plane. Nothing moved; the result includes the limits. |
 | `busy` | Another skill is running, the robot is stopping, or the last motion has not stopped. Nothing moved. |
-| `unreachable` | No kinematic/joint solution reaches the target (IK failed, joint limit, or excessive joint jump). Nothing moved. |
+| `unreachable` | No kinematic/joint solution reaches the target (IK failed or joint position limits exceeded). Nothing moved. |
+| `singularity` | Target pose or swept path passes too close to a kinematic singularity (e.g. wrist/elbow/shoulder alignment). Nothing moved; tilt or detour slightly around the singular region. |
+| `configuration_change` | IK reaches the target only by switching robot configuration branch (shoulder/elbow/wrist flip, axis turn wrap, or excessive joint jump). Nothing moved; choose an alternate approach/orientation or reposition via a neutral pose. |
 | `collision` | Planned path collides with the scene, fixtures, or robot self. Nothing moved. |
 | `safety_stopped` | Controller safety state blocked or halted motion (e-stop, protective stop, fault, or controller limit revision drift). Check `safety`. |
 | `stopped` | `stop` was requested during the motion. |

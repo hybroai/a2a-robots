@@ -200,8 +200,8 @@ def test_far_ik_configuration_is_rejected():
     with pytest.raises(PlanError) as exc_info:
         planner.plan("right", start, target, 0.02)
 
-    assert exc_info.value.failure_code is FailureCode.UNREACHABLE
-    assert "joint step" in exc_info.value.detail
+    assert exc_info.value.failure_code is FailureCode.CONFIGURATION_CHANGE
+    assert "configuration change" in exc_info.value.detail
 
 
 def test_planner_checks_intermediate_ee_poses_against_configured_limits():
@@ -234,3 +234,68 @@ def test_planner_checks_intermediate_ee_poses_against_configured_limits():
         planner.plan("right", start, target, 0.02)
     assert exc_info.value.failure_code is FailureCode.OUT_OF_WORKSPACE
     assert "mid_barrier" in exc_info.value.detail
+
+
+def test_planner_rejects_singularity_allows_escape_and_bounds_fk_calls():
+    reachy = FakeReachySDK()
+    assert reachy.r_arm is not None
+    joints = hand_joints("right")
+    bent_q = list(reachy.r_arm.get_current_positions(degrees=False))
+    # Fully straight elbow + aligned wrist -> singular configuration.
+    singular_q = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+    # Measure extra FK calls added by the singularity check (gRPC overhead must stay bounded).
+    fk_calls = 0
+    orig_fk = reachy.r_arm.forward_kinematics
+
+    def counting_fk(joints_positions=None, degrees=True):
+        nonlocal fk_calls
+        fk_calls += 1
+        return orig_fk(joints_positions, degrees=degrees)
+
+    reachy.r_arm.forward_kinematics = counting_fk  # type: ignore[method-assign]
+    start_pose = matrix_to_pose(orig_fk(bent_q, degrees=False), "world")
+    target = _offset_pose(start_pose, dx=0.02)
+
+    planner_no_sing = Reachy2Planner({"right": reachy.r_arm}, min_singular_value=None)
+    fk_calls = 0
+    planner_no_sing.plan("right", dict(zip(joints, bent_q, strict=True)), target, 0.02)
+    baseline_fk_calls = fk_calls
+
+    planner = Reachy2Planner({"right": reachy.r_arm}, min_singular_value=0.05)
+    fk_calls = 0
+    traj = planner.plan("right", dict(zip(joints, bent_q, strict=True)), target, 0.02)
+    assert traj.points
+    # At most 2 samples (midpoint + goal) * (1 + 7) = 16 extra FK calls.
+    assert fk_calls - baseline_fk_calls <= 16
+
+    reachy.r_arm.forward_kinematics = orig_fk  # type: ignore[method-assign]
+    singular_pose = matrix_to_pose(orig_fk(singular_q, degrees=False), "world")
+    orig_ik = reachy.r_arm.inverse_kinematics
+    reachy.r_arm.inverse_kinematics = (  # type: ignore[method-assign]
+        lambda target_matrix, q0=None, degrees=True: list(singular_q)
+    )
+    planner_wide = Reachy2Planner(
+        {"right": reachy.r_arm}, max_joint_delta_rad=2.0, min_singular_value=0.05
+    )
+    with pytest.raises(PlanError) as exc_info:
+        planner_wide.plan(
+            "right",
+            dict(zip(joints, bent_q, strict=True)),
+            singular_pose,
+            0.02,
+        )
+    assert exc_info.value.failure_code is FailureCode.SINGULARITY
+
+    # Escaping from the singular posture back to the bent posture succeeds.
+    reachy.r_arm.inverse_kinematics = (  # type: ignore[method-assign]
+        lambda target_matrix, q0=None, degrees=True: list(bent_q)
+    )
+    escape = planner_wide.plan(
+        "right",
+        dict(zip(joints, singular_q, strict=True)),
+        start_pose,
+        0.02,
+    )
+    assert escape.points
+    reachy.r_arm.inverse_kinematics = orig_ik  # type: ignore[method-assign]

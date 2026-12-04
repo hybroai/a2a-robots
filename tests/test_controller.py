@@ -627,3 +627,32 @@ async def test_move_path_updates_commanded_pose_and_is_preemptible_by_stop():
     assert stopped.success is True
     assert path_res.failure_code is FailureCode.STOPPED
     assert slow_backend.hold_calls == 1
+
+
+async def test_configuration_is_reported_when_backend_sets_it_and_omitted_otherwise():
+    plain = make_controller()
+    obs_plain = (await plain.run(req("observe"), "t1")).to_dict()
+    assert "configuration" not in obs_plain
+
+    configured_backend = FakeBackend(
+        configuration={"right": "shoulder_right,elbow_up,wrist_noflip"}
+    )
+    configured = make_controller(configured_backend)
+    obs = (await configured.run(req("observe"), "t2")).to_dict()
+    assert obs["configuration"] == {"right": "shoulder_right,elbow_up,wrist_noflip"}
+
+
+@pytest.mark.parametrize("code", [FailureCode.SINGULARITY, FailureCode.CONFIGURATION_CHANGE])
+async def test_singularity_and_configuration_change_outcomes_are_reported(code):
+    class KinematicRefusalBackend(FakeBackend):
+        def move_to(self, hand, target, stop):
+            del hand, target, stop
+            return MotionOutcome(code, f"rejected due to {code.value}")
+
+    backend = KinematicRefusalBackend()
+    controller = make_controller(backend)
+    before = right_position(backend)
+    result = await controller.run(req("move_to", hand="right", pose=pose(0.31, 0.1, 0.1)), "t1")
+    assert result.success is False
+    assert result.failure_code is code
+    assert right_position(backend) == before

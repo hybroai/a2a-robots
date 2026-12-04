@@ -82,6 +82,7 @@ class Reachy2Backend(RobotBackend):
         orientation_tolerance_rad: float = 0.05,
         max_speed_rad_s: float = 0.25,
         max_joint_delta_rad: float = 1.0,
+        min_singular_value: float | None = 1e-3,
         closed_opening_pct: float = 2.0,
         open_opening_pct: float = 95.0,
         gripper_step_pct: float = 10.0,
@@ -116,6 +117,8 @@ class Reachy2Backend(RobotBackend):
             raise ValueError("position_tolerance_m must be positive")
         if orientation_tolerance_rad <= 0.0:
             raise ValueError("orientation_tolerance_rad must be positive")
+        if min_singular_value is not None and min_singular_value <= 0.0:
+            raise ValueError("min_singular_value must be positive")
         if gripper_step_pct <= 0.0:
             raise ValueError("gripper_step_pct must be positive")
         if not (0.0 <= closed_opening_pct < open_opening_pct <= 100.0):
@@ -175,6 +178,7 @@ class Reachy2Backend(RobotBackend):
             frame=frame,
             max_speed_rad_s=max_speed_rad_s,
             max_joint_delta_rad=max_joint_delta_rad,
+            min_singular_value=min_singular_value,
             position_tolerance_m=position_tolerance_m,
             orientation_tolerance_rad=orientation_tolerance_rad,
         )
@@ -262,10 +266,10 @@ class Reachy2Backend(RobotBackend):
         with self._lock:
             q0 = self._read_arm_radians(hand)
             start = dict(zip(expected_joints, q0, strict=True))
-            try:
-                trajectory = self._planner.plan(hand, start, target, self._control_dt)
-            except PlanError as error:
-                return MotionOutcome(error.failure_code, error.detail)
+        try:
+            trajectory = self._planner.plan(hand, start, target, self._control_dt)
+        except PlanError as error:
+            return MotionOutcome(error.failure_code, error.detail)
 
         if tuple(trajectory.joints) != expected_joints:
             raise ValueError(
