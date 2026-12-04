@@ -300,6 +300,7 @@ Resolution in `RobotController.__init__(backend, limits)`:
      - If `limits.workspace is not None`: `frame` must equal `ctrl.workspace.frame`, and `limits.workspace` must be **contained inside** `ctrl.workspace` (`ctrl.min_xyz <= limits.min_xyz` and `limits.max_xyz <= ctrl.max_xyz`). Otherwise raise `ValueError` explaining the mismatch.
      - If `limits.max_speed_m_s is not None` and `ctrl.max_speed_m_s is not None` and `limits.max_speed_m_s > ctrl.max_speed_m_s`: raise `ValueError`. (Same for `max_speed_rad_s`.)
    - **Strictly additive zones:** `keep_out_zones`, `safety_planes`, and `reduced_speed_zones` are the union of `ctrl` and `limits`.
+   - **`reduced_speed_zones` enforcement:** advertised on the Agent Card and owned by the robot controller / safety PLC. Live slowdowns appear as `SafetyState.mode=reduced` / `speed_scale`. Host-side planners apply global `max_speed_m_s` / `max_speed_rad_s` only; they do not clamp per reduced-speed zone.
    - **Execution limits:** `max_step_m`, `max_step_rad`, `max_path_length_m`, `max_waypoints`, `skill_timeout_s`, and `stop_timeout_s` come directly from `limits` with no conflict against `ctrl`.
    - **`revision`:** preserved from `ctrl.revision`.
 
@@ -333,7 +334,8 @@ class SafetyState:
 - `SkillResult` gains an optional `safety: dict[str, Any] | None = None` field (omitted from JSON when `None`, matching `limits`).
 - **Pre-flight enforcement in `RobotController._run_motion`:**
   1. If `state.mode in (SafetyMode.ESTOP, SafetyMode.PROTECTIVE_STOP, SafetyMode.FAULT)` → refuse before motion with `FailureCode.SAFETY_STOPPED`.
-  2. **Post-startup drift guard:** if `self.limits.revision is not None` and `state.limits_revision != self.limits.revision` → refuse new motion with `FailureCode.SAFETY_STOPPED` (`"controller safety configuration changed since startup; restart adapter"`).
+  2. **Post-startup drift guard:** if `self.limits.revision is not None` **and** `state.limits_revision is not None` **and** `state.limits_revision != self.limits.revision` → refuse new motion with `FailureCode.SAFETY_STOPPED` (`"controller safety configuration changed since startup; restart adapter"`). A live `SafetyState` that omits `limits_revision` is treated as "not reporting revision" (still useful for e-stop/mode), not as drift.
+  3. Mid-motion e-stop / protective stop is **backend-owned**: `RobotController` checks `safety_state()` only before starting a skill. Host-streaming and industrial backends must abort on controller trips while executing and return `FailureCode.SAFETY_STOPPED` (or `STOPPED` when the adapter's stop flag is set).
 
 ### 6.4 Agent Card Extension (`safety-limits/v2`)
 

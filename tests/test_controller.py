@@ -574,12 +574,17 @@ async def test_safety_state_blocks_motion_on_estop_and_revision_drift():
     ok = await controller.run(req("move_to", hand="right", pose=pose(0.32, 0.1, 0.1)), "t2")
     assert ok.success is True
 
+    # Live state without limits_revision is not treated as drift
+    backend.current_safety_state = SafetyState(mode=SafetyMode.NORMAL)
+    no_rev = await controller.run(req("move_to", hand="right", pose=pose(0.34, 0.1, 0.1)), "t3")
+    assert no_rev.success is True
+
     # Controller safety revision drifts -> blocked before moving
     backend.current_safety_state = SafetyState(mode=SafetyMode.NORMAL, limits_revision="rev-2")
-    drifted = await controller.run(req("move_to", hand="right", pose=pose(0.34, 0.1, 0.1)), "t3")
+    drifted = await controller.run(req("move_to", hand="right", pose=pose(0.36, 0.1, 0.1)), "t4")
     assert drifted.failure_code is FailureCode.SAFETY_STOPPED
     assert "changed since startup" in (drifted.detail or "")
-    assert right_position(backend) == pytest.approx((0.32, 0.1, 0.1))
+    assert right_position(backend) == pytest.approx((0.34, 0.1, 0.1))
 
 
 async def test_move_path_updates_commanded_pose_and_is_preemptible_by_stop():

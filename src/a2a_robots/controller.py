@@ -181,8 +181,13 @@ class RobotController:
                 if safety.mode in BLOCKING_SAFETY_MODES:
                     detail = safety.detail or f"robot safety state is {safety.mode.value}"
                     return await self._result(request.skill, FailureCode.SAFETY_STOPPED, detail)
+                # Only compare when the live state reports a revision. A backend
+                # may expose SafetyState for e-stop/mode without echoing the
+                # static config hash; treat missing limits_revision as "not
+                # reporting", not as drift.
                 if (
                     self.limits.revision is not None
+                    and safety.limits_revision is not None
                     and safety.limits_revision != self.limits.revision
                 ):
                     return await self._result(

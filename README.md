@@ -82,7 +82,7 @@ Limits come from the robot controller via `RobotBackend.controller_limits()` (`C
 | `workspace` | required (or from controller) | An axis-aligned box in metres, in one named frame. Every pose/waypoint must use this frame. |
 | `keep_out_zones` | `()` | Forbidden `BoxZone` regions inside the workspace. |
 | `safety_planes` | `()` | Half-space `SafetyPlane` constraints (`dot(normal, position) <= offset_m`). |
-| `reduced_speed_zones` | `()` | Optional `BoxZone` regions with a lower `max_speed_m_s`. |
+| `reduced_speed_zones` | `()` | Optional `BoxZone` regions with a lower `max_speed_m_s`. Advertised from the controller; enforced by the robot controller / safety PLC (and reflected live via `SafetyState.speed_scale`). Host planners apply global `max_speed_*` only, not per-zone clamping. |
 | `max_step_m` | `0.01` (`None` allowed with `PathCheck.COLLISION`) | Largest move of one `move_to`, in metres. |
 | `max_step_rad` | `0.05` (`None` allowed with `PathCheck.COLLISION`) | Largest rotation of one `move_to`, in radians. |
 | `max_speed_m_s` / `max_speed_rad_s` | `None` | Optional TCP/joint speed ceilings. |
@@ -92,7 +92,7 @@ Limits come from the robot controller via `RobotBackend.controller_limits()` (`C
 
 - `RobotController` / `RobotAdapter` require `backend.path_check == PathCheck.COLLISION` by default (`require_path_check=PathCheck.COLLISION`). Backends without 3D scene collision checking (e.g. desk arms with `PathCheck.EE_WORKSPACE`, or `FakeBackend` with `PathCheck.NONE`) must opt out explicitly at startup, and the active `path_check` level is advertised in the agent card.
 - Unbounded steps (`max_step_m=None` / `max_step_rad=None`) and `move_path` require `PathCheck.COLLISION` (unless `require_path_check=PathCheck.NONE` for test doubles).
-- Live controller safety state (`SafetyState`: `normal`, `reduced`, `protective_stop`, `estop`, `fault`, plus `limits_revision`) is reported in `SkillResult.safety`. Blocking safety states or a changed controller `revision` refuse new motions with `safety_stopped`.
+- Live controller safety state (`SafetyState`: `normal`, `reduced`, `protective_stop`, `estop`, `fault`, plus optional `limits_revision`) is reported in `SkillResult.safety`. Blocking safety states refuse new motions with `safety_stopped`. A changed `limits_revision` (when both the startup `revision` and the live field are set) also refuses with `safety_stopped`. Mid-motion e-stop / protective stop is handled by the backend while it executes; the controller only re-checks `safety_state()` before the next skill.
 - A move larger than `max_step_m` or `max_step_rad`, a path exceeding `max_waypoints` / `max_path_length_m`, or a pose/waypoint violating `workspace`, `keep_out_zones`, or `safety_planes` is refused before anything moves. Moves are never clamped.
 - A step is measured from the hand's last target when its last skill was a successful `move_to` or `move_path`, because a robot settles within a small tolerance of the target, not exactly on it. After anything else (a failed move, a stop, a timeout, a cancel, or `open`/`close` on that hand) it is measured from the observed pose.
 - If a motion finishes its settle window without converging (`not_settled`), the controller calls `hold()` so hardware actuators stop pushing against any unmodeled obstruction.
