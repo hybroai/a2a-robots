@@ -299,3 +299,29 @@ def test_planner_rejects_singularity_allows_escape_and_bounds_fk_calls():
     )
     assert escape.points
     reachy.r_arm.inverse_kinematics = orig_ik  # type: ignore[method-assign]
+
+
+def test_singularity_jacobian_falls_back_to_backward_difference_at_upper_joint_limit():
+    reachy = FakeReachySDK()
+    assert reachy.r_arm is not None
+    joints = hand_joints("right")
+    q0 = list(reachy.r_arm.get_current_positions(degrees=False))
+    orig_fk = reachy.r_arm.forward_kinematics
+    upper_limit = q0[0] + 0.02
+
+    def limited_fk(joints_positions=None, degrees=True):
+        if joints_positions is not None and not degrees and joints_positions[0] > upper_limit:
+            raise ValueError("joint 0 exceeds upper limit")
+        return orig_fk(joints_positions, degrees=degrees)
+
+    goal_q = list(q0)
+    goal_q[0] = upper_limit  # sits right on the upper limit so +eps raises ValueError
+    target = matrix_to_pose(orig_fk(goal_q, degrees=False), "world")
+
+    reachy.r_arm.forward_kinematics = limited_fk  # type: ignore[method-assign]
+    reachy.r_arm.inverse_kinematics = (  # type: ignore[method-assign]
+        lambda target_matrix, q0=None, degrees=True: list(goal_q)
+    )
+    planner = Reachy2Planner({"right": reachy.r_arm}, min_singular_value=0.05)
+    traj = planner.plan("right", dict(zip(joints, q0, strict=True)), target, 0.02)
+    assert traj.points

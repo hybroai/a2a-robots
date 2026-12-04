@@ -89,6 +89,7 @@ flowchart TD
     PreCheck -- "Step / Path Budget" --> Budget["step_too_large / path_too_long"]
     PreCheck -- "Bounds / Zone" --> OOW["out_of_workspace"]
     PreCheck -- "IK / Joint Limits" --> Unreach["unreachable (nothing moved)"]
+    PreCheck -- "Singularity / Branch Flip" --> KinRefuse["singularity / configuration_change (nothing moved)"]
     PreCheck -- "Obstacle / Self" --> Coll["collision (nothing moved)"]
     PreCheck -- "Valid" --> Exec["Execute Motion"]
     Exec --> Outcome{"Execution Outcome"}

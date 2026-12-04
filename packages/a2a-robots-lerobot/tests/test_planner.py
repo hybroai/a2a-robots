@@ -315,3 +315,31 @@ def test_planner_rejects_near_singularity_and_allows_escape():
     )
     assert traj.points
     robot.kinematics["right"].inverse_kinematics = orig_ik  # type: ignore[method-assign]
+
+
+def test_singularity_jacobian_falls_back_to_backward_difference_at_upper_joint_limit():
+    robot = FakeLeRobot(bimanual=False, dof=5)
+    spec = robot.arms["right"]
+    q0 = [0.0, -0.35, 0.70, 0.20, 0.0]
+    upper_limit = q0[0] + 0.02
+    goal_q = list(q0)
+    goal_q[0] = upper_limit
+
+    solver = robot.kinematics["right"]
+    orig_fk = solver.forward_kinematics
+    target = LeRobotKinematicsPlanner(robot.arms, solvers=robot.kinematics).forward_pose(
+        "right", goal_q
+    )
+
+    def limited_fk(q_rad):
+        if q_rad[0] > upper_limit:
+            raise ValueError("joint 0 exceeds upper limit")
+        return orig_fk(q_rad)
+
+    solver.forward_kinematics = limited_fk  # type: ignore[method-assign]
+    solver.inverse_kinematics = lambda q, target_matrix, **kw: list(goal_q)  # type: ignore[method-assign]
+    planner = LeRobotKinematicsPlanner(
+        robot.arms, solvers=robot.kinematics, min_singular_value=0.05
+    )
+    traj = planner.plan("right", dict(zip(spec.arm_joints, q0, strict=True)), target, 0.02)
+    assert traj.points

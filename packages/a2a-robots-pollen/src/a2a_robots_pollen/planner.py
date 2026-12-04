@@ -217,17 +217,34 @@ class Reachy2Planner(Planner):
 
     @staticmethod
     def _sigma_min(arm: Any, q_rad: Sequence[float], *, eps: float = 1e-4) -> float:
-        t0 = np.asarray(arm.forward_kinematics(list(q_rad), degrees=False), dtype=np.float64)
+        try:
+            t0 = np.asarray(arm.forward_kinematics(list(q_rad), degrees=False), dtype=np.float64)
+        except (ValueError, RuntimeError) as exc:
+            raise PlanError(
+                FailureCode.UNREACHABLE, "forward kinematics failed during singularity check"
+            ) from exc
         p0 = t0[:3, 3]
         r0 = t0[:3, :3]
         n = len(q_rad)
         jac = np.zeros((6, n), dtype=np.float64)
         for j in range(n):
-            q_plus = [float(v) for v in q_rad]
-            q_plus[j] += eps
-            t1 = np.asarray(arm.forward_kinematics(q_plus, degrees=False), dtype=np.float64)
-            jac[:3, j] = (t1[:3, 3] - p0) / eps
-            dr = t1[:3, :3] @ r0.T
+            q_step = [float(v) for v in q_rad]
+            q_step[j] += eps
+            sign = 1.0
+            try:
+                t1 = np.asarray(arm.forward_kinematics(q_step, degrees=False), dtype=np.float64)
+            except (ValueError, RuntimeError):
+                q_step[j] = float(q_rad[j]) - eps
+                sign = -1.0
+                try:
+                    t1 = np.asarray(arm.forward_kinematics(q_step, degrees=False), dtype=np.float64)
+                except (ValueError, RuntimeError) as exc:
+                    raise PlanError(
+                        FailureCode.UNREACHABLE,
+                        "forward kinematics failed during singularity check",
+                    ) from exc
+            jac[:3, j] = sign * (t1[:3, 3] - p0) / eps
+            dr = (t1[:3, :3] @ r0.T) if sign > 0.0 else (r0 @ t1[:3, :3].T)
             jac[3:6, j] = (
                 0.5
                 * np.array(
