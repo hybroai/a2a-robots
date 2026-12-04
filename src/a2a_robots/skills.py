@@ -67,6 +67,7 @@ class SafetyState:
     speed_scale: float = 1.0
     detail: str | None = None
     limits_revision: str | None = None
+    frames_revision: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -86,6 +87,8 @@ class SafetyState:
             data["detail"] = self.detail
         if self.limits_revision is not None:
             data["limits_revision"] = self.limits_revision
+        if self.frames_revision is not None:
+            data["frames_revision"] = self.frames_revision
         return data
 
 
@@ -118,6 +121,8 @@ class SkillRequest:
     waypoints: tuple[Pose, ...] | None = None
     blend_radius_m: float = 0.0
     speed_scale: float = 1.0
+    frame: str | None = None
+    tool: str | None = None
 
 
 @dataclass(slots=True)
@@ -131,12 +136,15 @@ class SkillResult:
     final_pose: dict[str, Any] = field(default_factory=dict)
     contact: dict[str, Any] = field(default_factory=dict)
     held: dict[str, bool] = field(default_factory=dict)
+    tool: dict[str, str] | None = None
     configuration: dict[str, str] | None = None
     limits: dict[str, float | int] | None = None
     safety: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
+        if data["tool"] is None:
+            del data["tool"]
         if data["configuration"] is None:
             del data["configuration"]
         if data["limits"] is None:
@@ -173,27 +181,34 @@ def parse_request(
     if not isinstance(args, dict):
         raise RequestError("args must be a JSON object")
 
-    if skill in (Skill.OBSERVE, Skill.STOP):
+    if skill is Skill.STOP:
         _reject_extra(args, set())
         return SkillRequest(skill)
+    if skill is Skill.OBSERVE:
+        _reject_extra(args, {"frame"})
+        frame = _parse_optional_name(args.get("frame"), "frame")
+        return SkillRequest(skill, frame=frame)
 
     hand = args.get("hand")
     if hand not in hands:
         raise RequestError(f"hand must be one of {sorted(hands)}")
     if skill is Skill.MOVE_TO:
-        _reject_extra(args, {"hand", "pose"})
-        return SkillRequest(skill, hand, _parse_pose(args.get("pose")))
+        _reject_extra(args, {"hand", "pose", "tool"})
+        tool = _parse_optional_name(args.get("tool"), "tool")
+        return SkillRequest(skill, hand, _parse_pose(args.get("pose")), tool=tool)
     if skill is Skill.MOVE_PATH:
-        _reject_extra(args, {"hand", "waypoints", "blend_radius_m", "speed_scale"})
+        _reject_extra(args, {"hand", "waypoints", "blend_radius_m", "speed_scale", "tool"})
         waypoints = _parse_waypoints(args.get("waypoints"))
         blend_radius_m = _parse_blend_radius(args.get("blend_radius_m", 0.0))
         speed_scale = _parse_speed_scale(args.get("speed_scale", 1.0))
+        tool = _parse_optional_name(args.get("tool"), "tool")
         return SkillRequest(
             skill,
             hand,
             waypoints=waypoints,
             blend_radius_m=blend_radius_m,
             speed_scale=speed_scale,
+            tool=tool,
         )
 
     _reject_extra(args, {"hand"})
@@ -206,6 +221,14 @@ def _reject_extra(args: dict[str, Any], allowed: set[str]) -> None:
     extra = set(args) - allowed
     if extra:
         raise RequestError(f"unexpected args: {sorted(extra)}")
+
+
+def _parse_optional_name(raw: Any, field_name: str) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw:
+        raise RequestError(f"{field_name} must be a non-empty string")
+    return raw
 
 
 def _parse_waypoints(raw: Any) -> tuple[Pose, ...]:

@@ -10,10 +10,15 @@ from typing import Protocol
 
 import numpy as np
 
-from a2a_robots import FailureCode, PathCheck, Pose, SafetyLimits
+from a2a_robots import FailureCode, PathCheck, Pose, SafetyLimits, ToolFrame
 from a2a_robots.planning import JointTrajectory, PlanError, Planner, interpolate
 
 from .config import ArmSpec
+
+
+def tool_frame_to_matrix(tool: ToolFrame) -> np.ndarray:
+    """Convert a ``ToolFrame`` TCP offset into a 4x4 homogeneous transform."""
+    return pose_to_matrix(Pose(tool.mount_frame, tool.position, tool.orientation))
 
 
 def pose_to_matrix(pose: Pose) -> np.ndarray:
@@ -220,10 +225,15 @@ class LeRobotKinematicsPlanner(Planner):
         self._solvers: dict[str, KinematicsSolver] = {}
         self._base_transforms: dict[str, np.ndarray] = {}
         self._inv_base_transforms: dict[str, np.ndarray] = {}
+        self._tool_transforms: dict[str, np.ndarray] = {}
+        self._inv_tool_transforms: dict[str, np.ndarray] = {}
         for hand, spec in self._specs.items():
             base_tf = spec.resolved_base_transform()
             self._base_transforms[hand] = base_tf
             self._inv_base_transforms[hand] = np.linalg.inv(base_tf)
+            tool_tf = tool_frame_to_matrix(spec.resolved_tool_frame())
+            self._tool_transforms[hand] = tool_tf
+            self._inv_tool_transforms[hand] = np.linalg.inv(tool_tf)
             if hand in provided:
                 self._solvers[hand] = provided[hand]
             elif spec.urdf_path is not None:
@@ -250,7 +260,7 @@ class LeRobotKinematicsPlanner(Planner):
         """Compute the world-frame ``Pose`` for ``hand`` at radian joint angles ``q_rad``."""
         solver = self._solvers[hand]
         local_matrix = np.asarray(solver.forward_kinematics(q_rad), dtype=np.float64)
-        world_matrix = self._base_transforms[hand] @ local_matrix
+        world_matrix = self._base_transforms[hand] @ local_matrix @ self._tool_transforms[hand]
         return matrix_to_pose(world_matrix, frame or self._frame)
 
     def plan(
@@ -268,7 +278,9 @@ class LeRobotKinematicsPlanner(Planner):
         joints = spec.arm_joints
         q0 = [float(start[name]) for name in joints]
         target_world = pose_to_matrix(target)
-        target_local = self._inv_base_transforms[hand] @ target_world
+        target_local = (
+            self._inv_base_transforms[hand] @ target_world @ self._inv_tool_transforms[hand]
+        )
 
         try:
             solution = solver.inverse_kinematics(
@@ -325,8 +337,9 @@ class LeRobotKinematicsPlanner(Planner):
     ) -> float:
         solver = self._solvers[hand]
         base_tf = self._base_transforms[hand]
+        tool_tf = self._tool_transforms[hand]
         try:
-            t0 = base_tf @ np.asarray(solver.forward_kinematics(q_rad), dtype=np.float64)
+            t0 = base_tf @ np.asarray(solver.forward_kinematics(q_rad), dtype=np.float64) @ tool_tf
         except (ValueError, RuntimeError) as exc:
             raise PlanError(
                 FailureCode.UNREACHABLE, "forward kinematics failed during singularity check"
@@ -341,12 +354,20 @@ class LeRobotKinematicsPlanner(Planner):
             q_step[j] += eps
             sign = 1.0
             try:
-                t1 = base_tf @ np.asarray(solver.forward_kinematics(q_step), dtype=np.float64)
+                t1 = (
+                    base_tf
+                    @ np.asarray(solver.forward_kinematics(q_step), dtype=np.float64)
+                    @ tool_tf
+                )
             except (ValueError, RuntimeError):
                 q_step[j] = float(q_rad[j]) - eps
                 sign = -1.0
                 try:
-                    t1 = base_tf @ np.asarray(solver.forward_kinematics(q_step), dtype=np.float64)
+                    t1 = (
+                        base_tf
+                        @ np.asarray(solver.forward_kinematics(q_step), dtype=np.float64)
+                        @ tool_tf
+                    )
                 except (ValueError, RuntimeError) as exc:
                     raise PlanError(
                         FailureCode.UNREACHABLE,

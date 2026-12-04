@@ -9,6 +9,8 @@ from typing import Literal
 
 import numpy as np
 
+from a2a_robots import ToolFrame
+
 JointUnit = Literal["deg", "rad"]
 
 SO_ARM_JOINTS: tuple[str, ...] = (
@@ -51,6 +53,7 @@ class ArmSpec:
     joint_unit: JointUnit = "deg"
     urdf_path: str | Path | None = None
     target_frame_name: str = "gripper_frame_link"
+    tool_frame: ToolFrame | None = None
     base_transform: np.ndarray | Sequence[Sequence[float]] | None = None
     position_weight: float = 1.0
     orientation_weight: float = 0.01
@@ -117,6 +120,11 @@ class ArmSpec:
 
     def resolved_base_transform(self) -> np.ndarray:
         return _normalize_transform(self.base_transform)
+
+    def resolved_tool_frame(self) -> ToolFrame:
+        if self.tool_frame is not None:
+            return self.tool_frame
+        return ToolFrame(name=self.target_frame_name, mount_frame=self.target_frame_name)
 
 
 def so101_hand_spec(

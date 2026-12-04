@@ -14,6 +14,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+from .frames import FrameCatalog
 from .limits import ControllerLimits, SafetyLimits
 from .planning import PathCheck
 from .skills import FailureCode, Pose, SafetyState, Skill
@@ -25,6 +26,7 @@ class HandState:
     contact: dict[str, float] = field(default_factory=dict)
     held: bool = False
     configuration: str | None = None
+    tool: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,12 +63,28 @@ class RobotBackend(ABC):
         """Read static physical safety limits from the robot controller, if available."""
         return None
 
+    def controller_frames(self) -> FrameCatalog | None:
+        """Read calibrated work frames and per-hand tool frames (TCPs) from the backend."""
+        return None
+
+    @property
+    def supports_tool_selection(self) -> bool:
+        """True when ``move_to`` and ``move_path`` accept keyword-only ``tool: str | None``.
+
+        Required when any hand declares more than one ``ToolFrame``.
+        """
+        return False
+
     def safety_state(self) -> SafetyState | None:
         """Read live safety status (e-stop, protective stop, reduced speed), if available."""
         return None
 
     def configure_limits(self, limits: SafetyLimits) -> None:
         """Receive the resolved effective limits once at controller startup."""
+        return None
+
+    def configure_frames(self, frames: FrameCatalog) -> None:
+        """Receive the resolved frame catalog once at controller startup."""
         return None
 
     @abstractmethod

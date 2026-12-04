@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 
-from a2a_robots import FailureCode, PathCheck, Pose, SafetyLimits
+from a2a_robots import FailureCode, PathCheck, Pose, SafetyLimits, ToolFrame
 from a2a_robots.planning import JointTrajectory, PlanError, Planner, interpolate
 
 ARM_JOINTS: tuple[str, ...] = (
@@ -25,6 +25,11 @@ ARM_JOINTS: tuple[str, ...] = (
 def hand_joints(hand: str) -> tuple[str, ...]:
     """Return the canonical ordered 7-DoF joint names for a Reachy 2 arm."""
     return tuple(f"{hand}_{joint}" for joint in ARM_JOINTS)
+
+
+def tool_frame_to_matrix(tool: ToolFrame) -> np.ndarray:
+    """Convert a ``ToolFrame`` TCP offset into a 4x4 homogeneous transform."""
+    return pose_to_matrix(Pose(tool.mount_frame, tool.position, tool.orientation))
 
 
 def pose_to_matrix(pose: Pose) -> np.ndarray:
@@ -124,6 +129,7 @@ class Reachy2Planner(Planner):
         min_singular_value: float | None = 1e-3,
         position_tolerance_m: float = 0.005,
         orientation_tolerance_rad: float = 0.05,
+        tools: Mapping[str, ToolFrame] | None = None,
         limits: SafetyLimits | None = None,
     ) -> None:
         """``max_joint_delta_rad`` rejects IK solutions that jump farther than this
@@ -143,6 +149,16 @@ class Reachy2Planner(Planner):
         self._min_singular_value = min_singular_value
         self._position_tolerance_m = position_tolerance_m
         self._orientation_tolerance_rad = orientation_tolerance_rad
+        provided_tools = dict(tools or {})
+        self._tool_transforms: dict[str, np.ndarray] = {}
+        self._inv_tool_transforms: dict[str, np.ndarray] = {}
+        for hand in self._arms:
+            if hand in provided_tools:
+                tf = tool_frame_to_matrix(provided_tools[hand])
+            else:
+                tf = np.eye(4, dtype=np.float64)
+            self._tool_transforms[hand] = tf
+            self._inv_tool_transforms[hand] = np.linalg.inv(tf)
         self._limits = limits
 
     @property
@@ -166,7 +182,8 @@ class Reachy2Planner(Planner):
 
         joints = hand_joints(hand)
         q0 = [float(start[name]) for name in joints]
-        target_matrix = pose_to_matrix(target)
+        tool_tf = self._tool_transforms[hand]
+        target_matrix = pose_to_matrix(target) @ self._inv_tool_transforms[hand]
 
         try:
             solution = arm.inverse_kinematics(target_matrix, q0=q0, degrees=False)
@@ -177,7 +194,9 @@ class Reachy2Planner(Planner):
                 )
             # Always pass explicit 7-element joint angles in radians because
             # reachy2-sdk 1.0.15 has a bug when forward_kinematics() reads present state.
-            fk_matrix = np.asarray(arm.forward_kinematics(goal, degrees=False), dtype=np.float64)
+            fk_matrix = (
+                np.asarray(arm.forward_kinematics(goal, degrees=False), dtype=np.float64) @ tool_tf
+            )
         except (ValueError, RuntimeError) as exc:
             raise PlanError(
                 FailureCode.UNREACHABLE, "no joint solution reaches the target"
@@ -201,12 +220,13 @@ class Reachy2Planner(Planner):
         speeds = [max_speed] * len(joints)
         points = interpolate(q0, goal, speeds, dt)
         if self._min_singular_value is not None:
-            self._check_path_singularities(arm, q0, points)
+            self._check_path_singularities(arm, q0, points, tool_tf)
         if self._limits is not None and self._limits.workspace is not None:
             frame = target.frame or self._frame
             for point in points:
-                pt_matrix = np.asarray(
-                    arm.forward_kinematics(list(point), degrees=False), dtype=np.float64
+                pt_matrix = (
+                    np.asarray(arm.forward_kinematics(list(point), degrees=False), dtype=np.float64)
+                    @ tool_tf
                 )
                 refusal = self._limits.check_pose(matrix_to_pose(pt_matrix, frame))
                 if refusal is not None:
@@ -216,9 +236,14 @@ class Reachy2Planner(Planner):
         return JointTrajectory(joints, tuple(points), dt)
 
     @staticmethod
-    def _sigma_min(arm: Any, q_rad: Sequence[float], *, eps: float = 1e-4) -> float:
+    def _sigma_min(
+        arm: Any, q_rad: Sequence[float], tool_tf: np.ndarray, *, eps: float = 1e-4
+    ) -> float:
         try:
-            t0 = np.asarray(arm.forward_kinematics(list(q_rad), degrees=False), dtype=np.float64)
+            t0 = (
+                np.asarray(arm.forward_kinematics(list(q_rad), degrees=False), dtype=np.float64)
+                @ tool_tf
+            )
         except (ValueError, RuntimeError) as exc:
             raise PlanError(
                 FailureCode.UNREACHABLE, "forward kinematics failed during singularity check"
@@ -232,12 +257,18 @@ class Reachy2Planner(Planner):
             q_step[j] += eps
             sign = 1.0
             try:
-                t1 = np.asarray(arm.forward_kinematics(q_step, degrees=False), dtype=np.float64)
+                t1 = (
+                    np.asarray(arm.forward_kinematics(q_step, degrees=False), dtype=np.float64)
+                    @ tool_tf
+                )
             except (ValueError, RuntimeError):
                 q_step[j] = float(q_rad[j]) - eps
                 sign = -1.0
                 try:
-                    t1 = np.asarray(arm.forward_kinematics(q_step, degrees=False), dtype=np.float64)
+                    t1 = (
+                        np.asarray(arm.forward_kinematics(q_step, degrees=False), dtype=np.float64)
+                        @ tool_tf
+                    )
                 except (ValueError, RuntimeError) as exc:
                     raise PlanError(
                         FailureCode.UNREACHABLE,
@@ -256,14 +287,18 @@ class Reachy2Planner(Planner):
         return float(np.linalg.svd(jac, compute_uv=False)[-1])
 
     def _check_path_singularities(
-        self, arm: Any, q0: Sequence[float], points: Sequence[tuple[float, ...]]
+        self,
+        arm: Any,
+        q0: Sequence[float],
+        points: Sequence[tuple[float, ...]],
+        tool_tf: np.ndarray,
     ) -> None:
         threshold = self._min_singular_value
         assert threshold is not None
-        sigmas = [self._sigma_min(arm, point) for point in points]
+        sigmas = [self._sigma_min(arm, point, tool_tf) for point in points]
         if all(s >= threshold for s in sigmas):
             return
-        sigma_start = self._sigma_min(arm, q0)
+        sigma_start = self._sigma_min(arm, q0, tool_tf)
         escaped = sigma_start >= threshold
         for idx, sigma in enumerate(sigmas):
             is_final = idx == len(sigmas) - 1
