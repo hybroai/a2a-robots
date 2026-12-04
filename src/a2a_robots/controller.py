@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import inspect
 import logging
 import threading
 from collections.abc import Mapping
@@ -38,6 +39,18 @@ class StopError(UserFacingError):
 
 class SkillCancelled(Exception):
     """The motion was stopped by ``cancel`` for its own task."""
+
+
+def _check_accepts_tool(method: object, name: str) -> None:
+    params = inspect.signature(method).parameters  # type: ignore[arg-type]
+    tool_param = params.get("tool")
+    accepts_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if not accepts_kw and (
+        tool_param is None or tool_param.kind is inspect.Parameter.POSITIONAL_ONLY
+    ):
+        raise ValueError(
+            f"{name} must accept keyword argument 'tool' when supports_tool_selection=True"
+        )
 
 
 class RobotController:
@@ -88,6 +101,10 @@ class RobotController:
                 )
 
         assert resolved.workspace is not None
+        if backend.supports_tool_selection:
+            _check_accepts_tool(backend.move_to, f"{type(backend).__name__}.move_to")
+            if Skill.MOVE_PATH in supported:
+                _check_accepts_tool(backend.move_path, f"{type(backend).__name__}.move_path")
         resolved_frames = resolve_frames(
             backend.controller_frames(),
             frames,

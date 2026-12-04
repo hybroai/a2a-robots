@@ -417,7 +417,7 @@ Validation rules in `parse_request`:
 ### 7.2 Pre-Flight Check & Execution Semantics
 
 In [`RobotController._run_motion`](../src/a2a_robots/controller.py#L93-L143):
-1. All `waypoints[i].frame` must equal `workspace.frame` (else `RequestError`).
+1. All `waypoints[i].frame` must be `workspace.frame` or a registered work frame (else `RequestError`), and are resolved into `workspace.frame` before limit checks.
 2. Check busy/stopping flags (`FailureCode.BUSY`) and live `safety_state()` (`FailureCode.SAFETY_STOPPED`).
 3. Run `limits.check_path(current, waypoints)`:
    - `len(waypoints) > limits.max_waypoints` → `FailureCode.PATH_TOO_LONG` (with path `limits` included).

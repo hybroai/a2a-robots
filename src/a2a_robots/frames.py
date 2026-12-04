@@ -507,7 +507,7 @@ def resolve_frames(
 
     revision = (
         controller.revision
-        if controller is not None
+        if controller is not None and controller.revision is not None
         else (adapter.revision if adapter is not None else None)
     )
     return FrameCatalog(

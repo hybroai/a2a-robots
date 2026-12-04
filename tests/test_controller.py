@@ -765,3 +765,16 @@ async def test_multi_tool_selection_tracks_tcp_steps_and_reports_active_tool():
     assert drifted.failure_code is FailureCode.SAFETY_STOPPED
     assert "frame configuration changed" in (drifted.detail or "")
     assert (await controller.run(req("observe"), "t5")).success is True
+
+
+def test_supports_tool_selection_requires_tool_kwarg_at_startup():
+    class BadMultiToolBackend(FakeBackend):
+        @property
+        def supports_tool_selection(self) -> bool:
+            return True
+
+        def move_to(self, hand, target, stop):  # missing 'tool' kwarg
+            return super().move_to(hand, target, stop)
+
+    with pytest.raises(ValueError, match="must accept keyword argument 'tool'"):
+        RobotController(BadMultiToolBackend(), make_limits(), require_path_check=PathCheck.NONE)
