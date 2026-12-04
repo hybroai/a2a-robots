@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.2.0](https://github.com/hybroai/a2a-robots/compare/a2a-robots-v0.1.2...a2a-robots-v0.2.0) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* 
+
+### Features
+
+* add move_path, controller safety limits, path checking, and split failure codes ([8f84a15](https://github.com/hybroai/a2a-robots/commit/8f84a153837a05a5da2cb3db69d2342242eb9383))
+
+
+### Bug Fixes
+
+* **controller:** ignore missing limits_revision in safety drift guard ([4cf3ef2](https://github.com/hybroai/a2a-robots/commit/4cf3ef2de478d3750b6c5f271df2afff25ea3001))
+
 ## [0.1.2](https://github.com/hybroai/a2a-robots/compare/a2a-robots-v0.1.1...a2a-robots-v0.1.2) (2026-11-18)
 
 
