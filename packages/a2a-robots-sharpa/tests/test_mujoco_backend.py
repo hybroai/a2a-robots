@@ -8,7 +8,7 @@ import mujoco
 import numpy as np
 import pytest
 
-from a2a_robots import FailureCode, Pose, RobotController, SafetyLimits, Workspace
+from a2a_robots import FailureCode, Pose, RobotController, SafetyLimits, ToolFrame, Workspace
 from a2a_robots.skills import parse_request
 from a2a_robots_sharpa import SharpaMujocoBackend, load_model
 
@@ -215,6 +215,28 @@ def test_unsettled_move_returns_not_settled():
     b = backend(settle_time_s=0.02, position_tolerance_m=1e-9)
     outcome = b.move_to("right", Pose("world", (0.01, 0.15, 0.0), IDENTITY), threading.Event())
     assert outcome.failure_code is FailureCode.NOT_SETTLED
+
+
+def test_custom_tool_frame_offsets_observe_move_and_workspace_checks():
+    pinch = ToolFrame("pinch", "right_hand_C_MC", (0.0, 0.0, 0.08))
+    b = backend(tools={"right": pinch})
+    frames = b.controller_frames()
+    assert frames.active_tools["right"] == "pinch"
+    assert frames.active_tools["left"] == "palm"
+
+    state = b.observe()["right"]
+    assert state.tool == "pinch"
+    assert state.pose.position == pytest.approx((0.0, 0.15, 0.08), abs=1e-4)
+
+    target = Pose("world", (0.02, 0.15, 0.09), IDENTITY)
+    outcome = b.move_to("right", target, threading.Event())
+    assert outcome.failure_code is None
+    assert b.observe()["right"].pose.position == pytest.approx(target.position, abs=0.002)
+
+    # Ceiling below TCP z (0.095 < 0.10) rejects TCP move even though palm z is 0.02.
+    b.configure_limits(SafetyLimits(Workspace("world", (-0.3, -0.5, -0.3), (0.3, 0.5, 0.095))))
+    refused = b.move_to("right", Pose("world", (0.02, 0.15, 0.10), IDENTITY), threading.Event())
+    assert refused.failure_code is FailureCode.OUT_OF_WORKSPACE
 
 
 # The real Sharpa Wave model. CI downloads it; locally run
