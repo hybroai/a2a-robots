@@ -374,10 +374,9 @@ class LeRobotKinematicsPlanner(Planner):
     ) -> None:
         threshold = self._min_singular_value
         assert threshold is not None
-        sample_indices = _sample_indices(len(points), max_samples=5)
         sigmas = [
-            self._sigma_min(hand, points[i], include_orientation=include_orientation)
-            for i in sample_indices
+            self._sigma_min(hand, point, include_orientation=include_orientation)
+            for point in points
         ]
         if all(s >= threshold for s in sigmas):
             return
@@ -407,13 +406,3 @@ class LeRobotKinematicsPlanner(Planner):
                         f"target remains near a kinematic singularity "
                         f"(min singular value {sigma:.4f} < {threshold})",
                     )
-
-
-def _sample_indices(count: int, *, max_samples: int) -> list[int]:
-    if count <= max_samples:
-        return list(range(count))
-    step = (count - 1) / (max_samples - 1)
-    indices = sorted({round(i * step) for i in range(max_samples)})
-    if indices[-1] != count - 1:
-        indices.append(count - 1)
-    return indices

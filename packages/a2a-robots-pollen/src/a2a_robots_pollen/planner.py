@@ -260,10 +260,7 @@ class Reachy2Planner(Planner):
     ) -> None:
         threshold = self._min_singular_value
         assert threshold is not None
-        # Keep gRPC forward_kinematics RPC count bounded: inspect midpoint and goal only,
-        # and evaluate q0 lazily only if either sample falls below threshold.
-        indices = [len(points) // 2, len(points) - 1] if len(points) > 1 else [0]
-        sigmas = [self._sigma_min(arm, points[i]) for i in indices]
+        sigmas = [self._sigma_min(arm, point) for point in points]
         if all(s >= threshold for s in sigmas):
             return
         sigma_start = self._sigma_min(arm, q0)

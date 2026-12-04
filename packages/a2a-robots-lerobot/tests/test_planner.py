@@ -343,3 +343,35 @@ def test_singularity_jacobian_falls_back_to_backward_difference_at_upper_joint_l
     )
     traj = planner.plan("right", dict(zip(spec.arm_joints, q0, strict=True)), target, 0.02)
     assert traj.points
+
+
+def test_singularity_check_inspects_all_trajectory_points():
+    robot = FakeLeRobot(bimanual=False, dof=5)
+    spec = robot.arms["right"]
+    obs = robot.get_observation()
+    q0 = [math.radians(obs[k]) for k in spec.resolved_observation_keys()]
+    start = dict(zip(spec.arm_joints, q0, strict=True))
+    planner_no_sing = LeRobotKinematicsPlanner(robot.arms, solvers=robot.kinematics)
+    planner = LeRobotKinematicsPlanner(
+        robot.arms, solvers=robot.kinematics, min_singular_value=0.05
+    )
+    start_pose = planner.forward_pose("right", q0)
+    target = _offset_pose(start_pose, dx=0.02, dz=0.01)
+    dry_run = planner_no_sing.plan("right", start, target, 0.02)
+    assert len(dry_run.points) >= 3
+    interior = dry_run.points[len(dry_run.points) // 2]
+
+    # Force a synthetic singularity dip at one interior point and verify the
+    # planner refuses it instead of only sampling sparse checkpoints.
+    orig_sigma_min = planner._sigma_min
+
+    def sigma_with_interior_dip(hand, q_rad, *, include_orientation, eps=1e-4):
+        if np.allclose(np.asarray(q_rad), np.asarray(interior), atol=1e-9):
+            return 0.01
+        sigma = orig_sigma_min(hand, q_rad, include_orientation=include_orientation, eps=eps)
+        return sigma
+
+    planner._sigma_min = sigma_with_interior_dip  # type: ignore[method-assign]
+    with pytest.raises(PlanError) as exc_info:
+        planner.plan("right", start, target, 0.02)
+    assert exc_info.value.failure_code is FailureCode.SINGULARITY
