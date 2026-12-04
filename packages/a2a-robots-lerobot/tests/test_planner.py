@@ -17,6 +17,7 @@ from a2a_robots_lerobot import (
     matrix_to_pose,
     pose_error,
     pose_to_matrix,
+    so101_arms,
 )
 
 
@@ -428,20 +429,7 @@ def test_custom_tool_frame_offsets_observe_and_move_in_lerobot():
 
     tip = ToolFrame("suction_tip", "gripper_frame_link", (0.0, 0.0, 0.05))
     robot = FakeLeRobot(bimanual=False, dof=5)
-    base_spec = robot.arms["right"]
-    arms_with_tip = {
-        "right": ArmSpec(
-            arm_joints=base_spec.arm_joints,
-            action_keys=base_spec.action_keys,
-            observation_keys=base_spec.observation_keys,
-            gripper_action_key=base_spec.gripper_action_key,
-            gripper_observation_key=base_spec.gripper_observation_key,
-            joint_unit=base_spec.joint_unit,
-            target_frame_name=base_spec.target_frame_name,
-            tool_frame=tip,
-            check_orientation=base_spec.check_orientation,
-        )
-    }
+    arms_with_tip = so101_arms(tool_frame=tip)
     backend = LeRobotArmBackend(robot, arms_with_tip, solvers=robot.kinematics, realtime=False)
     assert backend.controller_frames().active_tools == {"right": "suction_tip"}
     state = backend.observe()["right"]

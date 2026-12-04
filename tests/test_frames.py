@@ -201,3 +201,11 @@ def test_resolve_frames_enforces_controller_ownership_and_tool_pinning():
         resolve_frames(
             diff_mount, None, base_frame="world", hands=HANDS, supports_tool_selection=True
         )
+
+    # Adapter revision is preserved when backend controller_frames() has revision=None.
+    ctrl_no_rev = FrameCatalog(base_frame="world", tools={"right": (suction,)})
+    adapter_with_rev = FrameCatalog(
+        work_frames=(WorkFrame("tray", "world", (0.2, 0.0, 0.0)),), revision="cell-v1"
+    )
+    merged_rev = resolve_frames(ctrl_no_rev, adapter_with_rev, base_frame="world", hands=HANDS)
+    assert merged_rev.revision == "cell-v1"
