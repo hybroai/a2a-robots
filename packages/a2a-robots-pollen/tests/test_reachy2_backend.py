@@ -9,6 +9,7 @@ import pytest
 
 from a2a_robots import (
     FailureCode,
+    PathCheck,
     Pose,
     RobotAdapter,
     RobotController,
@@ -191,7 +192,7 @@ def test_stopped_open_clears_held_once_opening_leaves_grasp_width():
     assert state.contact == {}
 
 
-def test_open_and_close_timeout_when_gripper_stuck():
+def test_open_and_close_return_not_settled_when_gripper_stuck():
     reachy = FakeReachySDK()
     backend = Reachy2Backend(reachy, realtime=False)
     assert reachy.r_arm is not None
@@ -200,14 +201,14 @@ def test_open_and_close_timeout_when_gripper_stuck():
     # Stuck nearly closed: open never reaches the open threshold.
     reachy.r_arm.gripper.opening = 10.0
     opened = backend.open("right", threading.Event())
-    assert opened.failure_code is FailureCode.TIMEOUT
+    assert opened.failure_code is FailureCode.NOT_SETTLED
     assert reachy.r_arm.gripper.opening == 10.0
 
     # Stuck fully open: close never reaches the closed threshold, and opening
     # stays at/above open_opening_pct so the stall is not mistaken for a grasp.
     reachy.r_arm.gripper.opening = 100.0
     closed = backend.close("right", threading.Event())
-    assert closed.failure_code is FailureCode.TIMEOUT
+    assert closed.failure_code is FailureCode.NOT_SETTLED
     assert backend.observe()["right"].held is False
 
 
@@ -288,7 +289,7 @@ async def test_controller_and_adapter_end_to_end():
         max_step_m=0.05,
         max_step_rad=0.25,
     )
-    controller = RobotController(backend, limits)
+    controller = RobotController(backend, limits, require_path_check=PathCheck.EE_WORKSPACE)
 
     obs = await controller.run(parse_request({"skill": "observe"}, backend.hands), "t1")
     assert obs.success is True
@@ -336,7 +337,9 @@ async def test_controller_and_adapter_end_to_end():
     await asyncio.wait_for(controller.aclose(), 1)
 
     # Smoke-check RobotAdapter metadata and cleanup
-    adapter = RobotAdapter(backend, limits, name="Reachy 2 Test")
+    adapter = RobotAdapter(
+        backend, limits, name="Reachy 2 Test", require_path_check=PathCheck.EE_WORKSPACE
+    )
     assert adapter.get_metadata().name == "Reachy 2 Test"
     await asyncio.wait_for(adapter.close(), 1)
 

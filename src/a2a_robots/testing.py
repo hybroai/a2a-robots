@@ -25,7 +25,9 @@ import threading
 from collections.abc import Callable
 
 from .backend import MotionOutcome, RobotBackend
-from .skills import FailureCode, Pose
+from .limits import ControllerLimits
+from .planning import PathCheck
+from .skills import FailureCode, Pose, SafetyState, Skill
 
 
 class StopAfter(threading.Event):
@@ -64,7 +66,10 @@ class BackendContract:
     """Subclass as ``Test<Name>Contract`` and implement ``make_backend``.
 
     Override ``move_target`` if a small move along x is not reachable for the
-    robot, and the tolerances if it settles less precisely.
+    robot, and the tolerances if it settles less precisely. Override
+    ``invalid_path_targets`` when supporting ``move_path`` to verify that an
+    unreachable or colliding later waypoint prevents earlier waypoints from
+    moving the robot.
     """
 
     frame = "world"
@@ -81,6 +86,19 @@ class BackendContract:
         x, y, z = pose.position
         return Pose(pose.frame, (x + 0.01, y, z), pose.orientation)
 
+    def move_path_targets(self, backend: RobotBackend, hand: str) -> list[Pose]:
+        """A reachable two-waypoint path ending at ``move_target``."""
+        start = backend.observe()[hand].pose
+        target = self.move_target(backend, hand)
+        midpoint = tuple(
+            0.5 * (a + b) for a, b in zip(start.position, target.position, strict=True)
+        )
+        return [Pose(target.frame, midpoint, start.orientation), target]
+
+    def invalid_path_targets(self, backend: RobotBackend, hand: str) -> list[Pose] | None:
+        """Optional path whose first waypoint is valid and second fails pre-flight validation."""
+        return None
+
     # Helpers
 
     def _backend(self) -> RobotBackend:
@@ -96,18 +114,41 @@ class BackendContract:
     def _hand(self, backend: RobotBackend) -> str:
         return sorted(backend.hands)[0]
 
+    def _gripper_hand(self, backend: RobotBackend) -> str | None:
+        return sorted(backend.gripper_hands)[0] if backend.gripper_hands else None
+
     def _motions(self, backend: RobotBackend, hand: str):
-        target = self.move_target(backend, hand)
-        return {
-            "move_to": lambda stop: backend.move_to(hand, target, stop),
-            "open": lambda stop: backend.open(hand, stop),
-            "close": lambda stop: backend.close(hand, stop),
-        }
+        supported = backend.supported_skills
+        motions: dict[str, Callable[[threading.Event], MotionOutcome]] = {}
+        if Skill.MOVE_TO in supported:
+            target = self.move_target(backend, hand)
+            motions["move_to"] = lambda stop, t=target: backend.move_to(hand, t, stop)
+        if Skill.MOVE_PATH in supported:
+            waypoints = self.move_path_targets(backend, hand)
+            motions["move_path"] = lambda stop, w=waypoints: backend.move_path(hand, w, stop)
+        gripper_hand = self._gripper_hand(backend)
+        if gripper_hand is not None:
+            if Skill.OPEN in supported:
+                motions["open"] = lambda stop, h=gripper_hand: backend.open(h, stop)
+            if Skill.CLOSE in supported:
+                motions["close"] = lambda stop, h=gripper_hand: backend.close(h, stop)
+        return motions
 
     def _distance(self, a: Pose, b: Pose) -> float:
         return math.dist(a.position, b.position)
 
     # Checks
+
+    def test_capabilities_and_safety_hooks_are_valid(self) -> None:
+        backend = self._backend()
+        assert Skill.OBSERVE in backend.supported_skills
+        assert Skill.STOP in backend.supported_skills
+        assert backend.gripper_hands <= backend.hands
+        assert isinstance(backend.path_check, PathCheck)
+        ctrl_limits = backend.controller_limits()
+        assert ctrl_limits is None or isinstance(ctrl_limits, ControllerLimits)
+        safety = backend.safety_state()
+        assert safety is None or isinstance(safety, SafetyState)
 
     def test_observe_reports_every_hand(self) -> None:
         backend = self._backend()
@@ -123,6 +164,8 @@ class BackendContract:
 
     def test_move_to_reaches_the_target(self) -> None:
         backend = self._backend()
+        if Skill.MOVE_TO not in backend.supported_skills:
+            return
         hand = self._hand(backend)
         target = self.move_target(backend, hand)
         outcome = backend.move_to(hand, target, threading.Event())
@@ -130,8 +173,39 @@ class BackendContract:
         reached = backend.observe()[hand].pose
         assert self._distance(reached, target) <= self.position_tolerance_m
 
+    def test_move_path_reaches_the_final_waypoint(self) -> None:
+        backend = self._backend()
+        if Skill.MOVE_PATH not in backend.supported_skills:
+            return
+        hand = self._hand(backend)
+        waypoints = self.move_path_targets(backend, hand)
+        outcome = backend.move_path(hand, waypoints, threading.Event())
+        assert outcome == MotionOutcome(), f"move_path failed: {outcome}"
+        reached = backend.observe()[hand].pose
+        assert self._distance(reached, waypoints[-1]) <= self.position_tolerance_m
+
+    def test_move_path_refuses_invalid_path_before_moving(self) -> None:
+        backend = self._backend()
+        if Skill.MOVE_PATH not in backend.supported_skills:
+            return
+        hand = self._hand(backend)
+        waypoints = self.invalid_path_targets(backend, hand)
+        if waypoints is None:
+            return
+        before = backend.observe()[hand].pose
+        outcome = backend.move_path(hand, waypoints, threading.Event())
+        assert outcome.failure_code in {
+            FailureCode.UNREACHABLE,
+            FailureCode.COLLISION,
+            FailureCode.OUT_OF_WORKSPACE,
+        }, f"unexpected outcome for invalid path: {outcome}"
+        after = backend.observe()[hand].pose
+        assert self._distance(before, after) <= self.position_tolerance_m
+
     def test_a_motion_stopped_before_it_starts_does_not_move(self) -> None:
-        for name in ("move_to", "open", "close"):
+        probe = self._backend()
+        names = tuple(self._motions(probe, self._hand(probe)))
+        for name in names:
             backend = self._backend()
             hand = self._hand(backend)
             before = backend.observe()[hand].pose
@@ -145,7 +219,9 @@ class BackendContract:
     def test_a_motion_polls_stop_while_it_runs(self) -> None:
         """A full motion checks stop more than ``stop_polls`` times, so it does
         not only check at the start and the end."""
-        for name in ("move_to", "open", "close"):
+        probe = self._backend()
+        names = tuple(self._motions(probe, self._hand(probe)))
+        for name in names:
             backend = self._backend()
             counter = StopAfter(math.inf)
             self._motions(backend, self._hand(backend))[name](counter)
@@ -154,17 +230,23 @@ class BackendContract:
             )
 
     def test_a_motion_stopped_partway_returns_stopped(self) -> None:
-        for name in ("move_to", "open", "close"):
+        probe = self._backend()
+        names = tuple(self._motions(probe, self._hand(probe)))
+        for name in names:
             backend = self._backend()
             hand = self._hand(backend)
-            target = self.move_target(backend, hand)
+            target = (
+                self.move_path_targets(backend, hand)[-1]
+                if name == "move_path"
+                else self.move_target(backend, hand)
+            )
             stop = StopAfter(self.stop_polls)
             outcome = self._motions(backend, hand)[name](stop)
             assert outcome.failure_code is FailureCode.STOPPED, f"{name}: {outcome}"
-            if name == "move_to":
+            if name in ("move_to", "move_path"):
                 reached = backend.observe()[hand].pose
                 assert self._distance(reached, target) > self.position_tolerance_m, (
-                    "move_to reached the target after stop was set"
+                    f"{name} reached the target after stop was set"
                 )
 
     def test_observe_is_safe_during_motion(self) -> None:

@@ -27,8 +27,9 @@ Requests are JSON, sent as a text part or a data part:
 | --- | --- | --- |
 | `observe` | none | Read only. Always allowed, even during motion. |
 | `move_to` | `hand`, `pose` | `frame`, `units` (`"m"`) and a unit quaternion are required. |
-| `open` | `hand` | |
-| `close` | `hand` | `held` reports whether something is now held. |
+| `move_path` | `hand`, `waypoints`, optional `blend_radius_m`, `speed_scale` | Advertised by backends that support full-path validation and execution. Every segment is validated for reach, safe zones, and collision before anything moves. |
+| `open` | `hand` | Advertised when the robot has a gripper. |
+| `close` | `hand` | `held` reports whether something is now held. Advertised when the robot has a gripper. |
 | `stop` | none | Stops motion now and freezes every hand. Always allowed. |
 
 Every skill returns the same result, as JSON text and as an `application/json` data part:
@@ -43,48 +44,64 @@ A skill that ran but did not succeed, or was refused before moving, is a complet
 
 | `failure_code` | Meaning |
 | --- | --- |
-| `step_too_large` | The move is larger than `max_step_m` or `max_step_rad`. Nothing moved; the result includes the step limits. |
-| `out_of_workspace` | The target is outside the workspace box. Nothing moved; the result includes the step limits. |
+| `step_too_large` | Single `move_to` is larger than `max_step_m` or `max_step_rad`. Nothing moved; the result includes the step limits. |
+| `path_too_long` | `move_path` exceeds `max_waypoints` or `max_path_length_m`. Nothing moved; the result includes the path limits. |
+| `out_of_workspace` | Target pose, waypoint, or planned path exits the workspace box or violates a keep-out zone / safety plane. Nothing moved; the result includes the limits. |
 | `busy` | Another skill is running, the robot is stopping, or the last motion has not stopped. Nothing moved. |
+| `unreachable` | No kinematic/joint solution reaches the target (IK failed, joint limit, or excessive joint jump). Nothing moved. |
+| `collision` | Planned path collides with the scene, fixtures, or robot self. Nothing moved. |
+| `safety_stopped` | Controller safety state blocked or halted motion (e-stop, protective stop, fault, or controller limit revision drift). Check `safety`. |
 | `stopped` | `stop` was requested during the motion. |
 | `timeout` | The motion took longer than `skill_timeout_s` and was stopped. |
+| `not_settled` | The command finished its settle window without reaching pose or gripper tolerances; the robot is held at its current pose. |
 | `slipped` | The backend lost the grasp. |
-| `unreachable` | The target could not be reached: the planner found no safe path, or the hand did not settle there. |
 
-A malformed request (unknown skill or hand, missing or extra fields, wrong units, a frame other than the workspace frame, or a non-unit quaternion) fails the A2A task with the reason, and nothing moves. A cancelled skill ends the task canceled; see Safety for when it ends failed instead.
+A malformed request (unknown or unsupported skill, unknown or gripperless hand, missing or extra fields, wrong units, a frame other than the workspace frame, or a non-unit quaternion) fails the A2A task with the reason, and nothing moves. A cancelled skill ends the task canceled; see Safety for when it ends failed instead.
 
 The agent card states the limits in a data-only [A2A extension](https://a2a-protocol.org/latest/topics/extensions/) under `capabilities.extensions`. It is not required, so clients need not activate it, and its URI is `a2a_robots.SAFETY_LIMITS_EXTENSION`:
 
 ```json
-{"uri": "https://github.com/hybroai/a2a-robots/extensions/safety-limits/v1",
+{"uri": "https://github.com/hybroai/a2a-robots/extensions/safety-limits/v2",
  "required": false,
- "params": {"frame": "world",
+ "params": {"source": "adapter", "path_check": "collision", "revision": null,
+   "frame": "world",
    "workspace": {"min_xyz": [0.0, -0.5, 0.0], "max_xyz": [0.6, 0.5, 0.5]},
+   "keep_out_zones": [], "safety_planes": [], "reduced_speed_zones": [],
    "max_step_m": 0.01, "max_step_rad": 0.05,
+   "max_speed_m_s": null, "max_speed_rad_s": null,
+   "max_path_length_m": null, "max_waypoints": 100,
    "skill_timeout_s": 10.0, "stop_timeout_s": 2.0}}
 ```
 
 ## Safety
 
-The limits come from `SafetyLimits`, passed to `RobotAdapter`:
+Limits come from the robot controller via `RobotBackend.controller_limits()` (`ControllerLimits`), from `SafetyLimits` passed to `RobotAdapter`, or merged from both (adapter physical bounds can narrow controller limits, never loosen them—looser bounds fail fast at startup):
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `workspace` | required | An axis-aligned box in metres, in one named frame. Every `move_to` pose must use this frame. |
-| `max_step_m` | 0.01 | Largest move of one `move_to`, in metres. |
-| `max_step_rad` | 0.05 | Largest rotation of one `move_to`, in radians. |
-| `skill_timeout_s` | 10.0 | A motion that runs longer is stopped and fails with `timeout`. |
-| `stop_timeout_s` | 2.0 | How long a stop may take before the robot is reported as possibly still moving. |
+| `workspace` | required (or from controller) | An axis-aligned box in metres, in one named frame. Every pose/waypoint must use this frame. |
+| `keep_out_zones` | `()` | Forbidden `BoxZone` regions inside the workspace. |
+| `safety_planes` | `()` | Half-space `SafetyPlane` constraints (`dot(normal, position) <= offset_m`). |
+| `reduced_speed_zones` | `()` | Optional `BoxZone` regions with a lower `max_speed_m_s`. |
+| `max_step_m` | `0.01` (`None` allowed with `PathCheck.COLLISION`) | Largest move of one `move_to`, in metres. |
+| `max_step_rad` | `0.05` (`None` allowed with `PathCheck.COLLISION`) | Largest rotation of one `move_to`, in radians. |
+| `max_speed_m_s` / `max_speed_rad_s` | `None` | Optional TCP/joint speed ceilings. |
+| `max_path_length_m` / `max_waypoints` | `None` / `100` | Optional total chord length cap and waypoint count cap for `move_path`. |
+| `skill_timeout_s` | `10.0` | A motion that runs longer is stopped and fails with `timeout`. |
+| `stop_timeout_s` | `2.0` | How long a stop may take before the robot is reported as possibly still moving. |
 
-- A move larger than `max_step_m` or `max_step_rad`, or a target outside the workspace box, is refused before anything moves. The result includes the limits. Moves are never clamped.
-- A step is measured from the hand's last target when its last skill was a successful `move_to`, because a robot settles within a small tolerance of the target, not exactly on it. After anything else (a failed move, a stop, a timeout, a cancel, or `open`/`close` on that hand) it is measured from the observed pose. So the hand moves at most `max_step_m` plus the backend's settle tolerance.
+- `RobotController` / `RobotAdapter` require `backend.path_check == PathCheck.COLLISION` by default (`require_path_check=PathCheck.COLLISION`). Backends without 3D scene collision checking (e.g. desk arms with `PathCheck.EE_WORKSPACE`, or `FakeBackend` with `PathCheck.NONE`) must opt out explicitly at startup, and the active `path_check` level is advertised in the agent card.
+- Unbounded steps (`max_step_m=None` / `max_step_rad=None`) and `move_path` require `PathCheck.COLLISION` (unless `require_path_check=PathCheck.NONE` for test doubles).
+- Live controller safety state (`SafetyState`: `normal`, `reduced`, `protective_stop`, `estop`, `fault`, plus `limits_revision`) is reported in `SkillResult.safety`. Blocking safety states or a changed controller `revision` refuse new motions with `safety_stopped`.
+- A move larger than `max_step_m` or `max_step_rad`, a path exceeding `max_waypoints` / `max_path_length_m`, or a pose/waypoint violating `workspace`, `keep_out_zones`, or `safety_planes` is refused before anything moves. Moves are never clamped.
+- A step is measured from the hand's last target when its last skill was a successful `move_to` or `move_path`, because a robot settles within a small tolerance of the target, not exactly on it. After anything else (a failed move, a stop, a timeout, a cancel, or `open`/`close` on that hand) it is measured from the observed pose.
+- If a motion finishes its settle window without converging (`not_settled`), the controller calls `hold()` so hardware actuators stop pushing against any unmodeled obstruction.
 - One skill runs at a time per robot. A second motion request fails at once with `busy` instead of queueing.
-- `stop`, `tasks/cancel`, timeouts and shutdown all stop the backend. Backends run in a worker thread and poll a stop flag every control step, so stopping does not depend on cancelling a Python task.
+- `stop`, `tasks/cancel`, timeouts and shutdown all stop the backend. Backends run in a worker thread and poll a stop flag every control step (or controller status poll), so stopping does not depend on cancelling a Python task.
 - `tasks/cancel` replies only after the motion has stopped and the hands are frozen, and the task is then canceled.
 - If the motion does not stop within `stop_timeout_s` (2 s by default), the hands are still told to hold, but the stop or timed-out skill fails with "the robot did not stop ... it may still be moving". No new motion starts until that motion ends.
 - A `tasks/cancel` whose stop times out keeps waiting for the motion, up to a2a-adapter's cancel wait (10 s). If the motion ends by then the task is canceled; otherwise `tasks/cancel` returns the task failed with "Cancel failed: the robot did not stop ... it may still be moving".
 - If the backend raises during a motion, the hands are frozen and the task fails. The error is logged on the server; the client gets a message naming the task, because backend errors can hold internal details.
-- The adapter checks only the target pose. The path to it is the planner's job (see below); `MujocoPlanner` rejects paths that collide with the simulated scene. Real hardware also needs the robot's own safety checks.
 - `serve_robot()` binds `127.0.0.1` by default, because anyone who can reach the server can move the robot.
 
 ## Quick start

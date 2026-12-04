@@ -11,7 +11,15 @@ from typing import Any
 
 import numpy as np
 
-from a2a_robots import FailureCode, HandState, MotionOutcome, Pose, RobotBackend
+from a2a_robots import (
+    FailureCode,
+    HandState,
+    MotionOutcome,
+    PathCheck,
+    Pose,
+    RobotBackend,
+    SafetyLimits,
+)
 from a2a_robots.planning import PlanError, Planner
 from a2a_robots_pollen.planner import (
     Reachy2Planner,
@@ -175,6 +183,14 @@ class Reachy2Backend(RobotBackend):
     def hands(self) -> frozenset[str]:
         return self._hands
 
+    @property
+    def path_check(self) -> PathCheck:
+        return self._planner.path_check
+
+    def configure_limits(self, limits: SafetyLimits) -> None:
+        if hasattr(self._planner, "set_limits"):
+            self._planner.set_limits(limits)
+
     @staticmethod
     def _arm_joint_objects(arm: Any) -> tuple[Any, ...]:
         return (
@@ -272,7 +288,7 @@ class Reachy2Backend(RobotBackend):
         if stop.is_set():
             return MotionOutcome(FailureCode.STOPPED, "motion stopped before completion")
         if not settled:
-            return MotionOutcome(FailureCode.UNREACHABLE, "the hand did not settle at the target")
+            return MotionOutcome(FailureCode.NOT_SETTLED, "the hand did not settle at the target")
         return MotionOutcome()
 
     def open(self, hand: str, stop: Event) -> MotionOutcome:
@@ -295,7 +311,7 @@ class Reachy2Backend(RobotBackend):
         if stop.is_set():
             return MotionOutcome(FailureCode.STOPPED, "motion stopped before completion")
         if not settled:
-            return MotionOutcome(FailureCode.TIMEOUT, "the gripper did not settle")
+            return MotionOutcome(FailureCode.NOT_SETTLED, "the gripper did not settle")
         with self._lock:
             # Clear grasp state only after a successful open, so a stopped or
             # timed-out open does not claim the hand released an object.
@@ -352,7 +368,7 @@ class Reachy2Backend(RobotBackend):
         if stop.is_set():
             return MotionOutcome(FailureCode.STOPPED, "motion stopped before completion")
         if not settled:
-            return MotionOutcome(FailureCode.TIMEOUT, "the gripper did not settle")
+            return MotionOutcome(FailureCode.NOT_SETTLED, "the gripper did not settle")
 
         with self._lock:
             # Mark the hand closed only after settle, so a stopped mid-close

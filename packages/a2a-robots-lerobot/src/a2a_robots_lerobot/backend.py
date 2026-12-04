@@ -12,7 +12,17 @@ from typing import Any
 
 import numpy as np
 
-from a2a_robots import FailureCode, HandState, MotionOutcome, Pose, RobotBackend
+from a2a_robots import (
+    FailureCode,
+    HandState,
+    MotionOutcome,
+    PathCheck,
+    Pose,
+    RequestError,
+    RobotBackend,
+    SafetyLimits,
+    Skill,
+)
 from a2a_robots.planning import PlanError, Planner
 
 from .config import ArmSpec
@@ -221,6 +231,27 @@ class LeRobotArmBackend(RobotBackend):
     def hands(self) -> frozenset[str]:
         return self._hands
 
+    @property
+    def gripper_hands(self) -> frozenset[str]:
+        return frozenset(
+            hand for hand, spec in self._specs.items() if spec.gripper_action_key is not None
+        )
+
+    @property
+    def supported_skills(self) -> frozenset[Skill]:
+        skills = {Skill.OBSERVE, Skill.MOVE_TO, Skill.STOP}
+        if self.gripper_hands:
+            skills.update({Skill.OPEN, Skill.CLOSE})
+        return frozenset(skills)
+
+    @property
+    def path_check(self) -> PathCheck:
+        return self._planner.path_check
+
+    def configure_limits(self, limits: SafetyLimits) -> None:
+        if hasattr(self._planner, "set_limits"):
+            self._planner.set_limits(limits)
+
     def _obs_to_rad(self, hand: str, obs: Mapping[str, Any]) -> list[float]:
         spec = self._specs[hand]
         raw = [float(obs[key]) for key in spec.resolved_observation_keys()]
@@ -353,15 +384,13 @@ class LeRobotArmBackend(RobotBackend):
         if stop.is_set():
             return MotionOutcome(FailureCode.STOPPED, "motion stopped before completion")
         if not settled:
-            return MotionOutcome(FailureCode.UNREACHABLE, "the hand did not settle at the target")
+            return MotionOutcome(FailureCode.NOT_SETTLED, "the hand did not settle at the target")
         return MotionOutcome()
 
     def open(self, hand: str, stop: Event) -> MotionOutcome:
         spec = self._specs[hand]
         if spec.gripper_action_key is None:
-            if stop.is_set():
-                return MotionOutcome(FailureCode.STOPPED, "motion stopped before completion")
-            return MotionOutcome(FailureCode.UNREACHABLE, f"hand {hand!r} has no gripper")
+            raise RequestError(f"hand {hand!r} has no gripper")
 
         grip_key = spec.gripper_action_key
         open_pct_threshold = _to_opening_pct(spec, spec.open_threshold)
@@ -389,7 +418,7 @@ class LeRobotArmBackend(RobotBackend):
         if stop.is_set():
             return MotionOutcome(FailureCode.STOPPED, "motion stopped before completion")
         if not settled:
-            return MotionOutcome(FailureCode.TIMEOUT, "the gripper did not settle")
+            return MotionOutcome(FailureCode.NOT_SETTLED, "the gripper did not settle")
         with self._lock:
             self._closed_hands.discard(hand)
             self._grasp_opening_pct.pop(hand, None)
@@ -398,9 +427,7 @@ class LeRobotArmBackend(RobotBackend):
     def close(self, hand: str, stop: Event) -> MotionOutcome:
         spec = self._specs[hand]
         if spec.gripper_action_key is None:
-            if stop.is_set():
-                return MotionOutcome(FailureCode.STOPPED, "motion stopped before completion")
-            return MotionOutcome(FailureCode.UNREACHABLE, f"hand {hand!r} has no gripper")
+            raise RequestError(f"hand {hand!r} has no gripper")
 
         grip_key = spec.gripper_action_key
         closed_pct_threshold = _to_opening_pct(spec, spec.closed_threshold)
@@ -449,7 +476,7 @@ class LeRobotArmBackend(RobotBackend):
         if stop.is_set():
             return MotionOutcome(FailureCode.STOPPED, "motion stopped before completion")
         if not settled:
-            return MotionOutcome(FailureCode.TIMEOUT, "the gripper did not settle")
+            return MotionOutcome(FailureCode.NOT_SETTLED, "the gripper did not settle")
 
         with self._lock:
             obs = self._robot.get_observation()

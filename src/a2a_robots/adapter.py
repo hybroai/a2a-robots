@@ -12,7 +12,8 @@ from google.protobuf import json_format, struct_pb2
 from .backend import RobotBackend
 from .controller import RobotController, SkillCancelled
 from .limits import SafetyLimits
-from .skills import RequestError, parse_request
+from .planning import PathCheck
+from .skills import RequestError, Skill, parse_request
 
 JSON = "application/json"
 _EXAMPLE_POSE = {
@@ -21,13 +22,19 @@ _EXAMPLE_POSE = {
     "position": [0.30, -0.20, 0.15],
     "orientation": {"quaternion": [1, 0, 0, 0]},
 }
+_EXAMPLE_POSE_2 = {
+    "frame": "world",
+    "units": "m",
+    "position": [0.40, -0.10, 0.20],
+    "orientation": {"quaternion": [1, 0, 0, 0]},
+}
 _EXAMPLE_RESULT = (
     '{"skill": "%s", "success": true, "failure_code": null, "detail": null, '
     '"final_pose": {"right": {...}}, "contact": {"right": {...}}, "held": {"right": false}}'
 )
 
 
-SAFETY_LIMITS_EXTENSION = "https://github.com/hybroai/a2a-robots/extensions/safety-limits/v1"
+SAFETY_LIMITS_EXTENSION = "https://github.com/hybroai/a2a-robots/extensions/safety-limits/v2"
 
 
 def _skill(skill_id: str, description: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -43,36 +50,63 @@ def _skill(skill_id: str, description: str, args: dict[str, Any]) -> dict[str, A
     }
 
 
-SKILLS = [
-    _skill("observe", "Read the pose, contact and held state of every hand. Always allowed.", {}),
-    _skill(
+_SKILL_SPECS: dict[Skill, dict[str, Any]] = {
+    Skill.OBSERVE: _skill(
+        "observe", "Read the pose, contact and held state of every hand. Always allowed.", {}
+    ),
+    Skill.MOVE_TO: _skill(
         "move_to",
         "Move a hand to a pose. frame, units and orientation are required; "
-        "a move larger than the step limit, or a target outside the workspace box, "
+        "a move larger than the step limit, or a target outside the safe workspace, "
         "is refused before anything moves. The limits are in the agent card's "
         "safety-limits extension.",
         {"hand": "right", "pose": _EXAMPLE_POSE},
     ),
-    _skill("open", "Open a hand.", {"hand": "right"}),
-    _skill(
+    Skill.MOVE_PATH: _skill(
+        "move_path",
+        "Validate and execute a full sequence of Cartesian waypoints for a hand. "
+        "Every segment is checked for reach, workspace, and collision before anything moves; "
+        "blend_radius_m (>= 0) and speed_scale (0 < s <= 1) are optional.",
+        {
+            "hand": "right",
+            "waypoints": [_EXAMPLE_POSE, _EXAMPLE_POSE_2],
+            "blend_radius_m": 0.01,
+            "speed_scale": 1.0,
+        },
+    ),
+    Skill.OPEN: _skill("open", "Open a hand.", {"hand": "right"}),
+    Skill.CLOSE: _skill(
         "close", "Close a hand; held reports whether it is holding something.", {"hand": "right"}
     ),
-    _skill("stop", "Stop all motion now and freeze every hand. Always allowed.", {}),
-]
+    Skill.STOP: _skill("stop", "Stop all motion now and freeze every hand. Always allowed.", {}),
+}
+
+SKILLS = list(_SKILL_SPECS.values())
 
 
-def _limits_extension(limits: SafetyLimits) -> dict[str, Any]:
-    """A data-only A2A extension that states the limits the adapter enforces."""
+def _limits_extension(limits: SafetyLimits, path_check: PathCheck) -> dict[str, Any]:
+    """A data-only A2A extension that states the limits the robot enforces."""
     workspace = limits.workspace
+    assert workspace is not None
     return {
         "uri": SAFETY_LIMITS_EXTENSION,
         "description": "Safety limits this robot enforces before anything moves.",
         "required": False,
         "params": {
+            "source": limits.source,
+            "path_check": path_check.value,
+            "revision": limits.revision,
             "frame": workspace.frame,
-            "workspace": {"min_xyz": list(workspace.min_xyz), "max_xyz": list(workspace.max_xyz)},
+            "workspace": workspace.to_dict(),
+            "keep_out_zones": [z.to_dict() for z in limits.keep_out_zones],
+            "safety_planes": [p.to_dict() for p in limits.safety_planes],
+            "reduced_speed_zones": [z.to_dict() for z in limits.reduced_speed_zones],
             "max_step_m": limits.max_step_m,
             "max_step_rad": limits.max_step_rad,
+            "max_speed_m_s": limits.max_speed_m_s,
+            "max_speed_rad_s": limits.max_speed_rad_s,
+            "max_path_length_m": limits.max_path_length_m,
+            "max_waypoints": limits.max_waypoints,
             "skill_timeout_s": limits.skill_timeout_s,
             "stop_timeout_s": limits.stop_timeout_s,
         },
@@ -89,19 +123,26 @@ class RobotAdapter(BaseA2AAdapter):
     def __init__(
         self,
         backend: RobotBackend,
-        limits: SafetyLimits,
+        limits: SafetyLimits | None = None,
         *,
         name: str = "Robot",
         description: str = "Task-level robot skills over A2A.",
+        require_path_check: PathCheck = PathCheck.COLLISION,
     ) -> None:
-        self.controller = RobotController(backend, limits)
+        self.controller = RobotController(backend, limits, require_path_check=require_path_check)
         self._name = name
         self._description = description
 
     async def invoke(self, user_input: str, context_id: str | None = None, **kwargs: Any):
         context = kwargs.get("context")
         payload = _request_payload(user_input, context)
-        request = parse_request(payload, self.controller.backend.hands)
+        backend = self.controller.backend
+        request = parse_request(
+            payload,
+            backend.hands,
+            supported_skills=backend.supported_skills,
+            gripper_hands=backend.gripper_hands,
+        )
         try:
             result = await self.controller.run(request, getattr(context, "task_id", None))
         except SkillCancelled as e:
@@ -122,11 +163,14 @@ class RobotAdapter(BaseA2AAdapter):
         await self.controller.aclose()
 
     def get_metadata(self) -> AdapterMetadata:
+        backend = self.controller.backend
+        supported = backend.supported_skills
+        skills = [spec for skill, spec in _SKILL_SPECS.items() if skill in supported]
         return AdapterMetadata(
             name=self._name,
             description=self._description,
-            skills=SKILLS,
-            extensions=[_limits_extension(self.controller.limits)],
+            skills=skills,
+            extensions=[_limits_extension(self.controller.limits, backend.path_check)],
             input_modes=[JSON, "text/plain"],
             output_modes=[JSON, "text/plain"],
         )

@@ -6,25 +6,35 @@ base driven by the position actuators ``<hand>_{x,y,z,roll,pitch,yaw}_joint_ctrl
 a palm body ``<hand>_hand_C_MC``, and finger joints ``<hand>_<finger>_*``, each
 with a ``<joint>_ctrl`` position actuator.
 
-The hand pose is the palm body frame in world coordinates. ``move_to`` asks a
-planner for a joint trajectory and streams it one target per control step, the
-way a real arm takes joint targets from a host-side planner. The simulation only
-advances while a motion runs, so the scene is frozen between skills.
+The hand pose is the palm body frame in world coordinates. ``move_to`` and
+``move_path`` ask a planner for a joint trajectory and stream it one target per
+control step, the way a real arm takes joint targets from a host-side planner.
+The simulation only advances while a motion runs, so the scene is frozen between
+skills.
 """
 
 from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import mujoco
 import numpy as np
 
-from a2a_robots import FailureCode, HandState, MotionOutcome, Pose, RobotBackend
-from a2a_robots.planning import PlanError, Planner
+from a2a_robots import (
+    FailureCode,
+    HandState,
+    MotionOutcome,
+    PathCheck,
+    Pose,
+    RobotBackend,
+    SafetyLimits,
+    Skill,
+)
+from a2a_robots.planning import JointTrajectory, PlanError, Planner
 
 from .planner import Chain, MujocoPlanner
 
@@ -89,6 +99,21 @@ class SharpaMujocoBackend(RobotBackend):
     def hands(self) -> frozenset[str]:
         return frozenset(self._hands)
 
+    @property
+    def supported_skills(self) -> frozenset[Skill]:
+        skills = {Skill.OBSERVE, Skill.MOVE_TO, Skill.OPEN, Skill.CLOSE, Skill.STOP}
+        if type(self._planner).plan_path is not Planner.plan_path:
+            skills.add(Skill.MOVE_PATH)
+        return frozenset(skills)
+
+    @property
+    def path_check(self) -> PathCheck:
+        return self._planner.path_check
+
+    def configure_limits(self, limits: SafetyLimits) -> None:
+        if hasattr(self._planner, "set_limits"):
+            self._planner.set_limits(limits)
+
     def observe(self) -> dict[str, HandState]:
         with self._lock:
             return {name: self._state(hand) for name, hand in self._hands.items()}
@@ -103,6 +128,38 @@ class SharpaMujocoBackend(RobotBackend):
                 trajectory = self._planner.plan(hand, start, target, self._control_dt)
             except PlanError as error:
                 return MotionOutcome(error.failure_code, error.detail)
+        return self._execute_trajectory(h, target, trajectory, stop)
+
+    def move_path(
+        self,
+        hand: str,
+        waypoints: Sequence[Pose],
+        stop: threading.Event,
+        *,
+        blend_radius_m: float = 0.0,
+        speed_scale: float = 1.0,
+    ) -> MotionOutcome:
+        h = self._hands[hand]
+        with self._lock:
+            start = dict(zip(h.base_joints, self._data.qpos[h.base_qpos], strict=True))
+            if isinstance(self._planner, MujocoPlanner):
+                self._planner.set_scene(self._data.qpos)
+            try:
+                trajectory = self._planner.plan_path(
+                    hand,
+                    start,
+                    waypoints,
+                    self._control_dt,
+                    blend_radius_m=blend_radius_m,
+                    speed_scale=speed_scale,
+                )
+            except PlanError as error:
+                return MotionOutcome(error.failure_code, error.detail)
+        return self._execute_trajectory(h, waypoints[-1], trajectory, stop)
+
+    def _execute_trajectory(
+        self, h: _Hand, target: Pose, trajectory: JointTrajectory, stop: threading.Event
+    ) -> MotionOutcome:
         if trajectory.joints != h.base_joints:
             raise ValueError(f"planner returned joints {trajectory.joints}, not {h.base_joints}")
         points = iter(trajectory.points)
@@ -121,7 +178,7 @@ class SharpaMujocoBackend(RobotBackend):
             return MotionOutcome()
         if stop.is_set():
             return MotionOutcome(FailureCode.STOPPED, "stopped before reaching the target")
-        return MotionOutcome(FailureCode.UNREACHABLE, "the hand did not settle at the target")
+        return MotionOutcome(FailureCode.NOT_SETTLED, "the hand did not settle at the target")
 
     def open(self, hand: str, stop: threading.Event) -> MotionOutcome:
         return self._move_fingers(self._hands[hand], self._hands[hand].open_targets, stop)
@@ -175,7 +232,7 @@ class SharpaMujocoBackend(RobotBackend):
             return MotionOutcome()
         if stop.is_set():
             return MotionOutcome(FailureCode.STOPPED, "stopped while moving the fingers")
-        return MotionOutcome(FailureCode.TIMEOUT, "the fingers did not settle")
+        return MotionOutcome(FailureCode.NOT_SETTLED, "the fingers did not settle")
 
     def _run(self, stop: threading.Event, done, extra_steps: int = 0) -> bool:
         """Step one control period at a time until ``done()`` or stop.

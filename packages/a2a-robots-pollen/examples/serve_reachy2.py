@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse
 import os
 
-from a2a_robots import RobotAdapter, SafetyLimits, Workspace, serve_robot
+from a2a_robots import PathCheck, RobotAdapter, SafetyLimits, Workspace, serve_robot
 from a2a_robots_pollen import FakeReachySDK, Reachy2Backend, connect
 
 
@@ -36,6 +36,8 @@ def build_adapter(*, fake: bool = False, host: str = "localhost") -> RobotAdapte
         limits,
         name="Pollen Reachy 2",
         description="Pollen Robotics Reachy 2 dual-arm humanoid robot via reachy2-sdk.",
+        # Reachy2Planner checks intermediate EE workspace poses, not 3D scene collisions.
+        require_path_check=PathCheck.EE_WORKSPACE,
     )
 
 
