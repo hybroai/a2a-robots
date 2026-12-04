@@ -1,6 +1,6 @@
 """Sharpa Wave hands for a2a-robots."""
 
-__version__ = "0.1.2"
+__version__ = "0.2.0"
 
 from .model import fetch_model
 from .mujoco_backend import SharpaMujocoBackend, load_model
