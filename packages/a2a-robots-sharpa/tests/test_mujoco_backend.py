@@ -179,6 +179,44 @@ async def test_controller_refuses_an_oversized_move_and_runs_a_grasp():
     await asyncio.wait_for(controller.aclose(), 1)
 
 
+async def test_controller_runs_multi_waypoint_move_path():
+    b = backend()
+    limits = SafetyLimits(Workspace("world", (-0.3, -0.5, -0.3), (0.3, 0.5, 0.3)))
+    controller = RobotController(b, limits)
+    waypoints = [
+        {
+            "frame": "world",
+            "units": "m",
+            "position": [0.02, 0.15, 0.0],
+            "orientation": {"quaternion": list(IDENTITY)},
+        },
+        {
+            "frame": "world",
+            "units": "m",
+            "position": [0.02, 0.15, 0.02],
+            "orientation": {"quaternion": list(IDENTITY)},
+        },
+    ]
+    req = parse_request(
+        {
+            "skill": "move_path",
+            "args": {"hand": "right", "waypoints": waypoints, "blend_radius_m": 0.005},
+        },
+        b.hands,
+        supported_skills=b.supported_skills,
+    )
+    res = await controller.run(req, "t-path")
+    assert res.success is True
+    assert position(b) == pytest.approx((0.02, 0.15, 0.02), abs=0.002)
+    await asyncio.wait_for(controller.aclose(), 1)
+
+
+def test_unsettled_move_returns_not_settled():
+    b = backend(settle_time_s=0.02, position_tolerance_m=1e-9)
+    outcome = b.move_to("right", Pose("world", (0.01, 0.15, 0.0), IDENTITY), threading.Event())
+    assert outcome.failure_code is FailureCode.NOT_SETTLED
+
+
 # The real Sharpa Wave model. CI downloads it; locally run
 #   uv run python -m a2a_robots_sharpa <dir>
 # and set SHARPA_MODEL_DIR=<dir>.

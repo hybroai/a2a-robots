@@ -4,10 +4,12 @@ cancel and timeouts can be exercised without hardware."""
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 from .backend import HandState, MotionOutcome, RobotBackend
-from .skills import FailureCode, Pose
+from .limits import ControllerLimits
+from .planning import PathCheck
+from .skills import FailureCode, Pose, SafetyState, Skill
 
 _IDENTITY = (1.0, 0.0, 0.0, 0.0)
 
@@ -22,6 +24,10 @@ class FakeBackend(RobotBackend):
         step_time_s: float = 0.01,
         reachable_objects: Iterable[str] = (),
         slipping: Iterable[str] = (),
+        supports_move_path: bool = True,
+        path_check: PathCheck = PathCheck.NONE,
+        controller_limits: ControllerLimits | None = None,
+        safety_state: SafetyState | None = None,
     ) -> None:
         """``reachable_objects`` names hands with an object to grasp;
         ``slipping`` names hands whose grasp slips."""
@@ -31,6 +37,10 @@ class FakeBackend(RobotBackend):
         self._step_time_s = step_time_s
         self._reachable = frozenset(reachable_objects)
         self._slipping = frozenset(slipping)
+        self._supports_move_path = supports_move_path
+        self._path_check = path_check
+        self._controller_limits = controller_limits
+        self.current_safety_state = safety_state
         self._lock = threading.Lock()
         self._state = {
             hand: HandState(Pose(frame, (0.3, 0.2 * (i - 0.5), 0.1), _IDENTITY))
@@ -43,14 +53,57 @@ class FakeBackend(RobotBackend):
     def hands(self) -> frozenset[str]:
         return self._hands
 
+    @property
+    def supported_skills(self) -> frozenset[Skill]:
+        skills = {Skill.OBSERVE, Skill.MOVE_TO, Skill.OPEN, Skill.CLOSE, Skill.STOP}
+        if self._supports_move_path:
+            skills.add(Skill.MOVE_PATH)
+        return frozenset(skills)
+
+    @property
+    def path_check(self) -> PathCheck:
+        return self._path_check
+
+    def controller_limits(self) -> ControllerLimits | None:
+        return self._controller_limits
+
+    def safety_state(self) -> SafetyState | None:
+        return self.current_safety_state
+
     def observe(self) -> dict[str, HandState]:
         with self._lock:
             return {h: HandState(s.pose, dict(s.contact), s.held) for h, s in self._state.items()}
 
     def move_to(self, hand: str, target: Pose, stop: threading.Event) -> MotionOutcome:
+        return self._move_segment(hand, target, stop, step_time_s=self._step_time_s)
+
+    def move_path(
+        self,
+        hand: str,
+        waypoints: Sequence[Pose],
+        stop: threading.Event,
+        *,
+        blend_radius_m: float = 0.0,
+        speed_scale: float = 1.0,
+    ) -> MotionOutcome:
+        del blend_radius_m
+        if not self._supports_move_path:
+            raise NotImplementedError("move_path is disabled on this FakeBackend")
+        if not waypoints:
+            raise ValueError("waypoints must not be empty")
+        step_time_s = self._step_time_s / speed_scale
+        for waypoint in waypoints:
+            outcome = self._move_segment(hand, waypoint, stop, step_time_s=step_time_s)
+            if outcome.failure_code is not None:
+                return outcome
+        return MotionOutcome()
+
+    def _move_segment(
+        self, hand: str, target: Pose, stop: threading.Event, *, step_time_s: float
+    ) -> MotionOutcome:
         start = self._state[hand].pose
         for i in range(1, self._steps + 1):
-            if not self._step(stop):
+            if not self._step(stop, step_time_s):
                 return MotionOutcome(FailureCode.STOPPED, "stopped before reaching the target")
             t = i / self._steps
             position = tuple(
@@ -93,6 +146,6 @@ class FakeBackend(RobotBackend):
     def shutdown(self) -> None:
         self.shut_down = True
 
-    def _step(self, stop: threading.Event) -> bool:
+    def _step(self, stop: threading.Event, timeout: float | None = None) -> bool:
         """Wait one control step; False when stop was requested."""
-        return not stop.wait(self._step_time_s)
+        return not stop.wait(self._step_time_s if timeout is None else timeout)

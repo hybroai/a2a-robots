@@ -34,7 +34,7 @@ uv run --directory packages/a2a-robots-lerobot --python 3.12 --extra serial \
 Or in Python:
 
 ```python
-from a2a_robots import RobotAdapter, SafetyLimits, Workspace, serve_robot
+from a2a_robots import PathCheck, RobotAdapter, SafetyLimits, Workspace, serve_robot
 from a2a_robots_lerobot import LeRobotArmBackend, so101_arms
 from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
@@ -45,7 +45,15 @@ robot = SO101Follower(
 )
 backend = LeRobotArmBackend(robot, so101_arms("/path/to/so101_new_calib.urdf"), connect=True)
 limits = SafetyLimits(workspace=Workspace("world", (-0.5, -0.5, -0.1), (0.6, 0.5, 0.6)))
-serve_robot(RobotAdapter(backend, limits, name="LeRobot SO-101"), port=9100)
+serve_robot(
+    RobotAdapter(
+        backend,
+        limits,
+        name="LeRobot SO-101",
+        require_path_check=PathCheck.EE_WORKSPACE,
+    ),
+    port=9100,
+)
 ```
 
 ## Tests

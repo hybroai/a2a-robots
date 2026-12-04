@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 
-from a2a_robots import FailureCode, Pose
+from a2a_robots import FailureCode, PathCheck, Pose, SafetyLimits
 from a2a_robots.planning import JointTrajectory, PlanError, Planner, interpolate
 
 ARM_JOINTS: tuple[str, ...] = (
@@ -123,6 +123,7 @@ class Reachy2Planner(Planner):
         max_joint_delta_rad: float = 1.0,
         position_tolerance_m: float = 0.005,
         orientation_tolerance_rad: float = 0.05,
+        limits: SafetyLimits | None = None,
     ) -> None:
         """``max_joint_delta_rad`` rejects IK solutions that jump farther than this
         on any joint from the start configuration. Adapter Cartesian step limits do
@@ -138,6 +139,15 @@ class Reachy2Planner(Planner):
         self._max_joint_delta_rad = max_joint_delta_rad
         self._position_tolerance_m = position_tolerance_m
         self._orientation_tolerance_rad = orientation_tolerance_rad
+        self._limits = limits
+
+    @property
+    def path_check(self) -> PathCheck:
+        return PathCheck.EE_WORKSPACE
+
+    def set_limits(self, limits: SafetyLimits | None) -> None:
+        """Configure effective workspace/zone and speed limits checked along planned paths."""
+        self._limits = limits
 
     def plan(
         self,
@@ -181,6 +191,20 @@ class Reachy2Planner(Planner):
                     "joint solution requires too large a joint step",
                 )
 
-        speeds = [self._max_speed_rad_s] * len(joints)
+        max_speed = self._max_speed_rad_s
+        if self._limits is not None and self._limits.max_speed_rad_s is not None:
+            max_speed = min(max_speed, self._limits.max_speed_rad_s)
+        speeds = [max_speed] * len(joints)
         points = interpolate(q0, goal, speeds, dt)
+        if self._limits is not None and self._limits.workspace is not None:
+            frame = target.frame or self._frame
+            for point in points:
+                pt_matrix = np.asarray(
+                    arm.forward_kinematics(list(point), degrees=False), dtype=np.float64
+                )
+                refusal = self._limits.check_pose(matrix_to_pose(pt_matrix, frame))
+                if refusal is not None:
+                    raise PlanError(
+                        refusal[0], f"planned trajectory leaves safe workspace: {refusal[1]}"
+                    )
         return JointTrajectory(joints, tuple(points), dt)

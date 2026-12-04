@@ -5,18 +5,34 @@ import pytest
 from helpers import make_limits, pose
 
 from a2a_robots import (
+    BoxZone,
+    ControllerLimits,
     FailureCode,
     FakeBackend,
+    MotionOutcome,
+    PathCheck,
     Pose,
     RequestError,
     RobotController,
+    SafetyMode,
+    SafetyPlane,
+    SafetyState,
     Skill,
     SkillCancelled,
     StopError,
+    Workspace,
 )
 from a2a_robots.skills import parse_request
 
 HANDS = frozenset({"left", "right"})
+
+
+def make_controller(backend=None, limits=None, *, require_path_check=PathCheck.NONE):
+    return RobotController(
+        backend or FakeBackend(),
+        limits if limits is not None else make_limits(),
+        require_path_check=require_path_check,
+    )
 
 
 def req(skill: str, **args):
@@ -92,7 +108,7 @@ async def test_oversized_rotation_is_refused(controller):
 
 
 async def test_target_outside_workspace_is_refused():
-    controller = RobotController(FakeBackend(), make_limits(max_step_m=10))
+    controller = make_controller(FakeBackend(), make_limits(max_step_m=10))
     result = await controller.run(req("move_to", hand="right", pose=pose(0.3, 0.1, 0.9)), "t1")
     assert result.failure_code is FailureCode.OUT_OF_WORKSPACE
 
@@ -106,7 +122,7 @@ async def test_wrong_frame_is_a_request_error(controller):
 
 async def test_second_motion_fails_fast_with_busy_while_observe_still_works():
     backend = FakeBackend(steps=50, step_time_s=0.01)
-    controller = RobotController(backend, make_limits())
+    controller = make_controller(backend, make_limits())
     first = asyncio.create_task(controller.run(req("open", hand="left"), "t1"))
     await asyncio.sleep(0.05)
 
@@ -120,7 +136,7 @@ async def test_second_motion_fails_fast_with_busy_while_observe_still_works():
 
 async def test_stop_preempts_a_running_move_and_freezes_the_pose():
     backend = FakeBackend(steps=100, step_time_s=0.01)
-    controller = RobotController(backend, make_limits())
+    controller = make_controller(backend, make_limits())
     move = asyncio.create_task(
         controller.run(req("move_to", hand="right", pose=pose(0.3, 0.1, 0.14)), "t1")
     )
@@ -140,7 +156,7 @@ async def test_stop_preempts_a_running_move_and_freezes_the_pose():
 
 async def test_timeout_stops_the_hand_instead_of_leaving_it_moving():
     backend = FakeBackend(steps=1000, step_time_s=0.01)
-    controller = RobotController(backend, make_limits(skill_timeout_s=0.1))
+    controller = make_controller(backend, make_limits(skill_timeout_s=0.1))
     result = await controller.run(req("move_to", hand="right", pose=pose(0.3, 0.1, 0.14)), "t1")
     z = right_position(backend)[2]
     await asyncio.sleep(0.05)
@@ -152,7 +168,7 @@ async def test_timeout_stops_the_hand_instead_of_leaving_it_moving():
 
 async def test_cancel_returns_once_the_hands_are_frozen():
     backend = FakeBackend(steps=100, step_time_s=0.01)
-    controller = RobotController(backend, make_limits())
+    controller = make_controller(backend, make_limits())
     move = asyncio.create_task(
         controller.run(req("move_to", hand="right", pose=pose(0.3, 0.1, 0.14)), "t1")
     )
@@ -172,7 +188,7 @@ async def test_cancel_returns_once_the_hands_are_frozen():
 async def test_cancelling_the_task_before_cancel_still_stops_the_backend_thread():
     """Some a2a-sdk versions cancel the running coroutine before calling cancel()."""
     backend = FakeBackend(steps=100, step_time_s=0.01)
-    controller = RobotController(backend, make_limits())
+    controller = make_controller(backend, make_limits())
     move = asyncio.create_task(
         controller.run(req("move_to", hand="right", pose=pose(0.3, 0.1, 0.14)), "t1")
     )
@@ -191,7 +207,7 @@ async def test_cancelling_the_task_before_cancel_still_stops_the_backend_thread(
 
 async def test_a_stop_the_backend_ignores_is_reported_and_blocks_new_motion():
     backend = IgnoresStopBackend()
-    controller = RobotController(backend, make_limits(stop_timeout_s=0.05))
+    controller = make_controller(backend, make_limits(stop_timeout_s=0.05))
     move = asyncio.create_task(controller.run(req("open", hand="right"), "t1"))
     await asyncio.sleep(0.02)
 
@@ -208,7 +224,7 @@ async def test_a_stop_the_backend_ignores_is_reported_and_blocks_new_motion():
 
 async def test_a_cancel_the_backend_ignores_raises_stop_error():
     backend = IgnoresStopBackend()
-    controller = RobotController(backend, make_limits(stop_timeout_s=0.05))
+    controller = make_controller(backend, make_limits(stop_timeout_s=0.05))
     move = asyncio.create_task(controller.run(req("open", hand="right"), "t1"))
     await asyncio.sleep(0.02)
 
@@ -224,7 +240,7 @@ async def test_a_cancelled_run_ends_only_after_the_motion_does():
     so the run must outlast the motion, even past the skill timeout."""
     backend = IgnoresStopBackend()
     limits = make_limits(skill_timeout_s=0.1, stop_timeout_s=0.05)
-    controller = RobotController(backend, limits)
+    controller = make_controller(backend, limits)
     move = asyncio.create_task(controller.run(req("open", hand="right"), "t1"))
     await asyncio.sleep(0.02)
 
@@ -240,7 +256,7 @@ async def test_a_cancelled_run_ends_only_after_the_motion_does():
 
 async def test_a_timeout_the_backend_ignores_fails_the_skill():
     backend = IgnoresStopBackend(steps=2)
-    controller = RobotController(backend, make_limits(skill_timeout_s=0.05, stop_timeout_s=0.05))
+    controller = make_controller(backend, make_limits(skill_timeout_s=0.05, stop_timeout_s=0.05))
     with pytest.raises(StopError):
         await controller.run(req("open", hand="right"), "t1")
     # The timed-out run has ended, but its motion thread is still going.
@@ -255,7 +271,7 @@ async def test_a_timeout_the_backend_ignores_fails_the_skill():
 
 async def test_a_backend_error_freezes_the_hands():
     backend = FailingMoveBackend()
-    controller = RobotController(backend, make_limits())
+    controller = make_controller(backend, make_limits())
     with pytest.raises(RuntimeError, match="motor fault"):
         await controller.run(req("open", hand="right"), "t1")
     assert backend.hold_calls == 1
@@ -264,7 +280,7 @@ async def test_a_backend_error_freezes_the_hands():
 
 async def test_no_motion_starts_while_an_idle_stop_is_freezing():
     backend = BlockingHoldBackend()
-    controller = RobotController(backend, make_limits())
+    controller = make_controller(backend, make_limits())
     stop = asyncio.create_task(controller.run(req("stop"), "t1"))
     assert await asyncio.to_thread(backend.hold_started.wait, 1)
     before = right_position(backend)
@@ -280,7 +296,7 @@ async def test_no_motion_starts_while_an_idle_stop_is_freezing():
 
 async def test_no_motion_starts_after_a_preempted_motion_until_the_freeze_ends():
     backend = BlockingHoldBackend(steps=100)
-    controller = RobotController(backend, make_limits())
+    controller = make_controller(backend, make_limits())
     move = asyncio.create_task(
         controller.run(req("move_to", hand="right", pose=pose(0.3, 0.1, 0.14)), "t1")
     )
@@ -300,7 +316,7 @@ async def test_no_motion_starts_after_a_preempted_motion_until_the_freeze_ends()
 
 async def test_cancel_without_a_task_id_stops_a_motion_started_without_one():
     backend = FakeBackend(steps=100, step_time_s=0.01)
-    controller = RobotController(backend, make_limits())
+    controller = make_controller(backend, make_limits())
     move = asyncio.create_task(controller.run(req("open", hand="right"), None))
     await asyncio.sleep(0.05)
     await controller.cancel(None)
@@ -327,7 +343,7 @@ def step_x(dx: float, start: float = 0.3):
 
 async def test_full_step_after_a_successful_move_is_measured_from_its_target():
     backend = SettlesShortBackend()
-    controller = RobotController(backend, make_limits())
+    controller = make_controller(backend, make_limits())
     assert (await controller.run(step_x(0.04), "t1")).success
 
     # 0.0499 m from the last target, but 0.0505 m from where the hand stopped.
@@ -339,7 +355,7 @@ async def test_full_step_after_a_successful_move_is_measured_from_its_target():
 
 async def test_steps_are_measured_from_the_observed_pose_after_a_stop():
     backend = SettlesShortBackend(steps=100, step_time_s=0.01)
-    controller = RobotController(backend, make_limits())
+    controller = make_controller(backend, make_limits())
     move = asyncio.create_task(controller.run(step_x(0.05), "t1"))
     await asyncio.sleep(0.1)
     await controller.run(req("stop"), "t2")
@@ -354,7 +370,7 @@ async def test_steps_are_measured_from_the_observed_pose_after_a_stop():
 @pytest.mark.parametrize("skill", ["open", "close"])
 async def test_steps_are_measured_from_the_observed_pose_after_the_fingers_move(skill):
     backend = SettlesShortBackend()
-    controller = RobotController(backend, make_limits())
+    controller = make_controller(backend, make_limits())
     assert (await controller.run(step_x(0.04), "t1")).success
     assert (await controller.run(req(skill, hand="right"), "t2")).success
 
@@ -365,7 +381,7 @@ async def test_steps_are_measured_from_the_observed_pose_after_the_fingers_move(
 
 async def test_a_refused_move_keeps_the_last_target():
     backend = SettlesShortBackend()
-    controller = RobotController(backend, make_limits())
+    controller = make_controller(backend, make_limits())
     assert (await controller.run(step_x(0.04), "t1")).success
     assert (await controller.run(step_x(0.2), "t2")).failure_code is FailureCode.STEP_TOO_LARGE
     assert (await controller.run(step_x(0.0899), "t3")).success
@@ -373,7 +389,7 @@ async def test_a_refused_move_keeps_the_last_target():
 
 async def test_the_last_target_is_per_hand():
     backend = SettlesShortBackend()
-    controller = RobotController(backend, make_limits())
+    controller = make_controller(backend, make_limits())
     assert (await controller.run(step_x(0.04), "t1")).success
     left = backend.observe()["left"].pose.position
     far_left = req("move_to", hand="left", pose=pose(left[0] + 0.0506, left[1], left[2]))
@@ -382,7 +398,7 @@ async def test_the_last_target_is_per_hand():
 
 async def test_cancel_for_another_task_does_not_stop_the_motion():
     backend = FakeBackend(steps=20, step_time_s=0.01)
-    controller = RobotController(backend, make_limits())
+    controller = make_controller(backend, make_limits())
     move = asyncio.create_task(controller.run(req("open", hand="right"), "t1"))
     await asyncio.sleep(0.03)
     await controller.cancel("other")
@@ -399,7 +415,7 @@ async def test_grasp_reports_held_and_contact(controller):
 
 
 async def test_slip_is_a_completed_result_with_success_false():
-    controller = RobotController(
+    controller = make_controller(
         FakeBackend(reachable_objects={"right"}, slipping={"right"}), make_limits()
     )
     result = await controller.run(req("close", hand="right"), "t1")
@@ -417,7 +433,7 @@ async def test_aclose_stops_and_shuts_down_the_backend(controller, backend):
 
 async def test_aclose_shuts_down_even_when_the_stop_times_out():
     backend = IgnoresStopBackend()
-    controller = RobotController(backend, make_limits(stop_timeout_s=0.05))
+    controller = make_controller(backend, make_limits(stop_timeout_s=0.05))
     move = asyncio.create_task(controller.run(req("open", hand="right"), "t1"))
     await asyncio.sleep(0.02)
     with pytest.raises(StopError):
@@ -425,3 +441,189 @@ async def test_aclose_shuts_down_even_when_the_stop_times_out():
     assert backend.shut_down
     backend.release.set()
     await move
+
+
+class NotSettledBackend(FakeBackend):
+    def move_to(self, hand, target, stop):
+        super().move_to(hand, target, stop)
+        return MotionOutcome(FailureCode.NOT_SETTLED, "the hand did not settle at the target")
+
+
+async def test_not_settled_calls_hold_to_relieve_actuator_torque():
+    backend = NotSettledBackend(steps=2, step_time_s=0.001)
+    controller = make_controller(backend, make_limits())
+    result = await controller.run(req("move_to", hand="right", pose=pose(0.31, 0.1, 0.1)), "t1")
+    assert not result.success
+    assert result.failure_code is FailureCode.NOT_SETTLED
+    assert backend.hold_calls == 1
+
+
+def test_path_check_is_required_by_default_and_gates_unbounded_steps_and_move_path():
+    with pytest.raises(ValueError, match="does not satisfy require_path_check"):
+        RobotController(FakeBackend(), make_limits())
+
+    ee_backend = FakeBackend(path_check=PathCheck.EE_WORKSPACE, supports_move_path=False)
+    with pytest.raises(ValueError, match="does not satisfy require_path_check"):
+        RobotController(ee_backend, make_limits())
+    # Explicitly opting into EE_WORKSPACE works for bounded move_to.
+    RobotController(ee_backend, make_limits(), require_path_check=PathCheck.EE_WORKSPACE)
+
+    # Lowering to EE_WORKSPACE still blocks unbounded steps and move_path.
+    with pytest.raises(ValueError, match="unbounded max_step_m"):
+        RobotController(
+            ee_backend,
+            make_limits(max_step_m=None),
+            require_path_check=PathCheck.EE_WORKSPACE,
+        )
+    ee_with_path = FakeBackend(path_check=PathCheck.EE_WORKSPACE, supports_move_path=True)
+    with pytest.raises(ValueError, match="move_path requires PathCheck.COLLISION"):
+        RobotController(ee_with_path, make_limits(), require_path_check=PathCheck.EE_WORKSPACE)
+
+    # COLLISION passes default policy including unbounded steps and move_path.
+    col_backend = FakeBackend(path_check=PathCheck.COLLISION, supports_move_path=True)
+    ctrl = RobotController(col_backend, make_limits(max_step_m=None, max_step_rad=None))
+    assert ctrl.limits.max_step_m is None
+
+
+async def test_move_path_runs_and_enforces_path_limits_and_zones():
+    limits = make_limits(
+        max_waypoints=2,
+        max_path_length_m=0.3,
+        keep_out_zones=(BoxZone("pillar", (0.44, 0.05, 0.05), (0.46, 0.15, 0.15)),),
+        safety_planes=(SafetyPlane("wall", (1.0, 0.0, 0.0), 0.55),),
+    )
+    backend = FakeBackend(steps=5, step_time_s=0.001, path_check=PathCheck.COLLISION)
+    controller = RobotController(backend, limits)
+
+    # Valid path (exceeds single-step max_step_m=0.05, allowed by move_path)
+    ok = await controller.run(
+        req("move_path", hand="right", waypoints=[pose(0.4, 0.1, 0.1), pose(0.4, 0.1, 0.2)]),
+        "t1",
+    )
+    assert ok.success is True
+    assert right_position(backend) == pytest.approx((0.4, 0.1, 0.2))
+
+    # Too many waypoints -> path_too_long with path limits
+    too_many = await controller.run(
+        req(
+            "move_path",
+            hand="right",
+            waypoints=[pose(0.4, 0.1, 0.2), pose(0.41, 0.1, 0.2), pose(0.42, 0.1, 0.2)],
+        ),
+        "t2",
+    )
+    assert too_many.failure_code is FailureCode.PATH_TOO_LONG
+    assert too_many.limits == {"max_waypoints": 2, "max_path_length_m": 0.3}
+
+    # Path length > 0.3 m -> path_too_long
+    too_long = await controller.run(
+        req("move_path", hand="right", waypoints=[pose(0.2, 0.1, 0.2), pose(0.4, 0.1, 0.2)]),
+        "t3",
+    )
+    assert too_long.failure_code is FailureCode.PATH_TOO_LONG
+
+    # Waypoint inside keep-out zone -> out_of_workspace naming waypoint index
+    in_zone = await controller.run(
+        req("move_path", hand="right", waypoints=[pose(0.4, 0.1, 0.2), pose(0.45, 0.1, 0.1)]),
+        "t4",
+    )
+    assert in_zone.failure_code is FailureCode.OUT_OF_WORKSPACE
+    assert "waypoint 1" in (in_zone.detail or "") and "pillar" in (in_zone.detail or "")
+
+    # Waypoint violates safety plane -> out_of_workspace
+    past_wall = await controller.run(
+        req("move_path", hand="right", waypoints=[pose(0.58, 0.1, 0.2)]),
+        "t5",
+    )
+    assert past_wall.failure_code is FailureCode.OUT_OF_WORKSPACE
+    assert "wall" in (past_wall.detail or "")
+
+    # Wrong frame in waypoint -> RequestError
+    with pytest.raises(RequestError, match="waypoints\\[0\\]\\.frame"):
+        await controller.run(
+            req("move_path", hand="right", waypoints=[pose(0.4, 0.1, 0.2, frame="tool")]),
+            "t6",
+        )
+
+
+async def test_safety_state_blocks_motion_on_estop_and_revision_drift():
+    ctrl_limits = ControllerLimits(
+        workspace=Workspace("world", (0.0, -0.5, 0.0), (0.6, 0.5, 0.5)),
+        revision="rev-1",
+    )
+    backend = FakeBackend(
+        steps=5,
+        step_time_s=0.001,
+        path_check=PathCheck.COLLISION,
+        controller_limits=ctrl_limits,
+        safety_state=SafetyState(
+            mode=SafetyMode.ESTOP, speed_scale=0.0, detail="door open", limits_revision="rev-1"
+        ),
+    )
+    controller = RobotController(backend)
+
+    before = right_position(backend)
+    estopped = await controller.run(req("move_to", hand="right", pose=pose(0.32, 0.1, 0.1)), "t1")
+    assert estopped.failure_code is FailureCode.SAFETY_STOPPED
+    assert estopped.detail == "door open"
+    assert estopped.safety is not None and estopped.safety["mode"] == "estop"
+    assert right_position(backend) == before
+
+    # Recover to NORMAL with matching revision -> succeeds
+    backend.current_safety_state = SafetyState(mode=SafetyMode.NORMAL, limits_revision="rev-1")
+    ok = await controller.run(req("move_to", hand="right", pose=pose(0.32, 0.1, 0.1)), "t2")
+    assert ok.success is True
+
+    # Live state without limits_revision is not treated as drift
+    backend.current_safety_state = SafetyState(mode=SafetyMode.NORMAL)
+    no_rev = await controller.run(req("move_to", hand="right", pose=pose(0.34, 0.1, 0.1)), "t3")
+    assert no_rev.success is True
+
+    # Controller safety revision drifts -> blocked before moving
+    backend.current_safety_state = SafetyState(mode=SafetyMode.NORMAL, limits_revision="rev-2")
+    drifted = await controller.run(req("move_to", hand="right", pose=pose(0.36, 0.1, 0.1)), "t4")
+    assert drifted.failure_code is FailureCode.SAFETY_STOPPED
+    assert "changed since startup" in (drifted.detail or "")
+    assert right_position(backend) == pytest.approx((0.34, 0.1, 0.1))
+
+
+async def test_move_path_updates_commanded_pose_and_is_preemptible_by_stop():
+    class SettlesShortPathBackend(FakeBackend):
+        def move_path(self, hand, waypoints, stop, *, blend_radius_m=0.0, speed_scale=1.0):
+            outcome = super().move_path(
+                hand, waypoints, stop, blend_radius_m=blend_radius_m, speed_scale=speed_scale
+            )
+            if outcome.failure_code is None:
+                with self._lock:
+                    p = self._state[hand].pose
+                    x, y, z = p.position
+                    self._state[hand].pose = Pose(p.frame, (x - 0.0006, y, z), p.orientation)
+            return outcome
+
+    backend = SettlesShortPathBackend(steps=5, step_time_s=0.001, path_check=PathCheck.COLLISION)
+    controller = RobotController(backend, make_limits(max_step_m=0.05))
+    assert (
+        await controller.run(
+            req("move_path", hand="right", waypoints=[pose(0.34, 0.1, 0.1), pose(0.4, 0.1, 0.1)]),
+            "t1",
+        )
+    ).success
+    # Follow-up move_to is 0.0499 m from waypoints[-1] (0.4), but 0.0505 m from settled x (0.3994).
+    assert (
+        await controller.run(req("move_to", hand="right", pose=pose(0.4499, 0.1, 0.1)), "t2")
+    ).success
+
+    slow_backend = FakeBackend(steps=100, step_time_s=0.01, path_check=PathCheck.COLLISION)
+    slow_ctrl = RobotController(slow_backend, make_limits())
+    path_task = asyncio.create_task(
+        slow_ctrl.run(
+            req("move_path", hand="right", waypoints=[pose(0.35, 0.1, 0.1), pose(0.4, 0.1, 0.1)]),
+            "t3",
+        )
+    )
+    await asyncio.sleep(0.05)
+    stopped = await asyncio.wait_for(slow_ctrl.run(req("stop"), "t4"), 0.5)
+    path_res = await path_task
+    assert stopped.success is True
+    assert path_res.failure_code is FailureCode.STOPPED
+    assert slow_backend.hold_calls == 1

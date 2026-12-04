@@ -5,7 +5,7 @@ import time
 import numpy as np
 import pytest
 
-from a2a_robots import FailureCode, Pose
+from a2a_robots import BoxZone, FailureCode, PathCheck, Pose, SafetyLimits, Workspace
 from a2a_robots.planning import JointTrajectory, PlanError, Planner
 from a2a_robots_lerobot import (
     SO_ARM_JOINTS,
@@ -241,3 +241,36 @@ def test_analytic_kinematics_validation():
         kin.forward_kinematics([0.0, 0.0])
     with pytest.raises(ValueError, match="4x4"):
         kin.inverse_kinematics([0.0] * 5, np.eye(3))
+
+
+def test_planner_checks_intermediate_ee_poses_against_configured_limits():
+    robot = FakeLeRobot(bimanual=False, dof=5)
+    spec = robot.arms["right"]
+    obs = robot.get_observation()
+    q0 = [math.radians(obs[k]) for k in spec.resolved_observation_keys()]
+    start = dict(zip(spec.arm_joints, q0, strict=True))
+
+    planner = LeRobotKinematicsPlanner(robot.arms, solvers=robot.kinematics)
+    assert planner.path_check is PathCheck.EE_WORKSPACE
+    start_pose = planner.forward_pose("right", q0)
+    target = _offset_pose(start_pose, dx=0.02, dz=0.01)
+    mid_x = start_pose.position[0] + 0.01
+    mid_y = start_pose.position[1]
+    mid_z = start_pose.position[2] + 0.005
+
+    planner.set_limits(
+        SafetyLimits(
+            workspace=Workspace("world", (-0.5, -0.5, -0.2), (0.6, 0.5, 0.6)),
+            keep_out_zones=(
+                BoxZone(
+                    "mid_barrier",
+                    (mid_x - 0.003, mid_y - 0.1, mid_z - 0.1),
+                    (mid_x + 0.003, mid_y + 0.1, mid_z + 0.1),
+                ),
+            ),
+        )
+    )
+    with pytest.raises(PlanError) as exc_info:
+        planner.plan("right", start, target, 0.02)
+    assert exc_info.value.failure_code is FailureCode.OUT_OF_WORKSPACE
+    assert "mid_barrier" in exc_info.value.detail

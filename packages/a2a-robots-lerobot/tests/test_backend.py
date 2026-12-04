@@ -8,10 +8,13 @@ import pytest
 
 from a2a_robots import (
     FailureCode,
+    PathCheck,
     Pose,
+    RequestError,
     RobotAdapter,
     RobotController,
     SafetyLimits,
+    Skill,
     Workspace,
 )
 from a2a_robots.skills import parse_request
@@ -328,7 +331,7 @@ def test_lagging_empty_air_gripper_does_not_false_grasp():
     assert backend.observe()["right"].held is False
 
 
-def test_gripperless_arm_returns_unreachable_on_open_and_close():
+def test_gripperless_arm_omits_gripper_skills_and_rejects_open_close():
     robot = FakeLeRobot(bimanual=False)
     spec = robot.arms["right"]
     arms = {
@@ -341,9 +344,19 @@ def test_gripperless_arm_returns_unreachable_on_open_and_close():
         )
     }
     backend = LeRobotArmBackend(robot, arms, solvers=robot.kinematics, realtime=False)
-    assert backend.open("right", threading.Event()).failure_code is FailureCode.UNREACHABLE
-    assert backend.close("right", threading.Event()).failure_code is FailureCode.UNREACHABLE
-    assert backend.open("right", _StopAfter(1)).failure_code is FailureCode.STOPPED
+    assert backend.gripper_hands == frozenset()
+    assert Skill.OPEN not in backend.supported_skills
+    assert Skill.CLOSE not in backend.supported_skills
+    with pytest.raises(RequestError, match="has no gripper"):
+        backend.open("right", threading.Event())
+    with pytest.raises(RequestError, match="has no gripper"):
+        backend.close("right", threading.Event())
+
+    limits = SafetyLimits(workspace=Workspace("world", (-0.5, -0.5, -0.2), (0.6, 0.5, 0.6)))
+    adapter = RobotAdapter(backend, limits, require_path_check=PathCheck.EE_WORKSPACE)
+    skill_ids = {s["id"] for s in adapter.get_metadata().skills}
+    assert "open" not in skill_ids
+    assert "close" not in skill_ids
 
 
 def test_placo_kinematics_missing_dependency_error(monkeypatch):
@@ -386,7 +399,7 @@ async def test_controller_and_adapter_end_to_end():
         max_step_m=0.05,
         max_step_rad=0.25,
     )
-    controller = RobotController(backend, limits)
+    controller = RobotController(backend, limits, require_path_check=PathCheck.EE_WORKSPACE)
 
     obs = await controller.run(parse_request({"skill": "observe"}, backend.hands), "t1")
     assert obs.success is True
@@ -438,6 +451,7 @@ async def test_controller_and_adapter_end_to_end():
         LeRobotArmBackend(FakeLeRobot(), FakeLeRobot().arms, solvers=FakeLeRobot().kinematics),
         limits,
         name="LeRobot Test",
+        require_path_check=PathCheck.EE_WORKSPACE,
     )
     assert adapter.get_metadata().name == "LeRobot Test"
     await asyncio.wait_for(adapter.close(), 1)

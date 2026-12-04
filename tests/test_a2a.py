@@ -9,7 +9,18 @@ import pytest
 from a2a_adapter import to_a2a
 from helpers import make_limits, pose
 
-from a2a_robots import SAFETY_LIMITS_EXTENSION, FakeBackend, RobotAdapter
+from a2a_robots import (
+    SAFETY_LIMITS_EXTENSION,
+    BoxZone,
+    ControllerLimits,
+    FakeBackend,
+    PathCheck,
+    RobotAdapter,
+    SafetyMode,
+    SafetyPlane,
+    SafetyState,
+    Workspace,
+)
 
 
 @pytest.fixture
@@ -19,7 +30,14 @@ def backend():
 
 @pytest.fixture
 async def client(backend):
-    app = to_a2a(RobotAdapter(backend, make_limits(), name="Fake robot"))
+    app = to_a2a(
+        RobotAdapter(
+            backend,
+            make_limits(),
+            name="Fake robot",
+            require_path_check=PathCheck.NONE,
+        )
+    )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://robot"
     ) as http:
@@ -153,7 +171,13 @@ async def test_tasks_cancel_fails_the_task_when_the_robot_does_not_stop(monkeypa
     # a2a-adapter waits this long for the run to end before it fails the task.
     monkeypatch.setattr("a2a_adapter.executor._CANCEL_SETTLE_TIMEOUT", 0.2)
     backend = IgnoresStopBackend()
-    app = to_a2a(RobotAdapter(backend, make_limits(stop_timeout_s=0.05)))
+    app = to_a2a(
+        RobotAdapter(
+            backend,
+            make_limits(stop_timeout_s=0.05),
+            require_path_check=PathCheck.NONE,
+        )
+    )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://robot"
     ) as client:
@@ -171,7 +195,13 @@ async def test_tasks_cancel_is_canceled_when_a_slow_stop_ends_in_time(monkeypatc
 
     monkeypatch.setattr("a2a_adapter.executor._CANCEL_SETTLE_TIMEOUT", 2.0)
     backend = IgnoresStopBackend()
-    app = to_a2a(RobotAdapter(backend, make_limits(stop_timeout_s=0.05)))
+    app = to_a2a(
+        RobotAdapter(
+            backend,
+            make_limits(stop_timeout_s=0.05),
+            require_path_check=PathCheck.NONE,
+        )
+    )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://robot"
     ) as client:
@@ -190,7 +220,7 @@ async def test_agent_card_lists_skills_with_examples_and_json_modes(client):
     assert "application/json" in card["defaultInputModes"]
     assert "application/json" in card["defaultOutputModes"]
     skills = {s["id"]: s for s in card["skills"]}
-    assert set(skills) == {"observe", "move_to", "open", "close", "stop"}
+    assert set(skills) == {"observe", "move_to", "move_path", "open", "close", "stop"}
     for skill in skills.values():
         assert json.loads(skill["examples"][0])["skill"] == skill["id"]
         assert "Request:" in skill["description"] and "Response:" in skill["description"]
@@ -201,12 +231,109 @@ async def test_agent_card_states_the_limits_in_an_extension(client):
     (extension,) = card["capabilities"]["extensions"]
 
     assert extension["uri"] == SAFETY_LIMITS_EXTENSION
+    assert SAFETY_LIMITS_EXTENSION.endswith("/v2")
     assert not extension.get("required", False)  # data-only: clients need not activate it
     assert extension["params"] == {
+        "source": "adapter",
+        "path_check": "none",
+        "revision": None,
         "frame": "world",
         "workspace": {"min_xyz": [0.0, -0.5, 0.0], "max_xyz": [0.6, 0.5, 0.5]},
+        "keep_out_zones": [],
+        "safety_planes": [],
+        "reduced_speed_zones": [],
         "max_step_m": 0.05,
         "max_step_rad": 0.1,
+        "max_speed_m_s": None,
+        "max_speed_rad_s": None,
+        "max_path_length_m": None,
+        "max_waypoints": 100,
         "skill_timeout_s": 5.0,
         "stop_timeout_s": 2.0,
     }
+
+
+async def test_agent_card_reflects_controller_limits_and_live_safety_state():
+    ctrl = ControllerLimits(
+        workspace=Workspace("world", (-0.8, -0.8, 0.0), (0.8, 0.8, 1.2)),
+        keep_out_zones=(BoxZone("pillar", (0.2, 0.2, 0.0), (0.35, 0.35, 0.5)),),
+        safety_planes=(SafetyPlane("door", (1.0, 0.0, 0.0), 0.75),),
+        max_speed_m_s=0.25,
+        revision="rev-1",
+    )
+    backend = FakeBackend(
+        steps=5,
+        step_time_s=0.001,
+        path_check=PathCheck.COLLISION,
+        controller_limits=ctrl,
+        safety_state=SafetyState(mode=SafetyMode.REDUCED, speed_scale=0.5, limits_revision="rev-1"),
+    )
+    # No adapter SafetyLimits needed when controller_limits() is provided; COLLISION passes default.
+    app = to_a2a(RobotAdapter(backend, name="Industrial Cell"))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://robot"
+    ) as http:
+        card = (await http.get("/.well-known/agent-card.json")).json()
+        (extension,) = card["capabilities"]["extensions"]
+        params = extension["params"]
+        assert params["source"] == "controller"
+        assert params["path_check"] == "collision"
+        assert params["revision"] == "rev-1"
+        assert params["max_step_m"] is None
+        assert params["max_speed_m_s"] == 0.25
+        assert params["keep_out_zones"][0]["name"] == "pillar"
+        assert params["safety_planes"][0]["name"] == "door"
+
+        obs = result_of((await rpc(http, "message/send", message(data_part("observe"))))["result"])
+        assert obs["safety"] == {
+            "mode": "reduced",
+            "speed_scale": 0.5,
+            "limits_revision": "rev-1",
+        }
+
+        path_res = result_of(
+            (
+                await rpc(
+                    http,
+                    "message/send",
+                    message(
+                        data_part(
+                            "move_path",
+                            hand="right",
+                            waypoints=[pose(0.4, 0.1, 0.2), pose(0.5, 0.1, 0.3)],
+                        )
+                    ),
+                )
+            )["result"]
+        )
+        assert path_res["success"] is True
+        assert path_res["final_pose"]["right"]["position"] == pytest.approx([0.5, 0.1, 0.3])
+
+
+async def test_unsupported_move_path_is_omitted_from_card_and_rejected():
+    backend = FakeBackend(supports_move_path=False, path_check=PathCheck.EE_WORKSPACE)
+    app = to_a2a(
+        RobotAdapter(
+            backend,
+            make_limits(),
+            name="MoveTo Only",
+            require_path_check=PathCheck.EE_WORKSPACE,
+        )
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://robot"
+    ) as http:
+        card = (await http.get("/.well-known/agent-card.json")).json()
+        skill_ids = {s["id"] for s in card["skills"]}
+        assert "move_path" not in skill_ids
+        assert card["capabilities"]["extensions"][0]["params"]["path_check"] == "ee_workspace"
+
+        task = (
+            await rpc(
+                http,
+                "message/send",
+                message(data_part("move_path", hand="right", waypoints=[pose(0.31, 0.1, 0.1)])),
+            )
+        )["result"]
+        assert task["status"]["state"] == "failed"
+        assert "not supported" in task["status"]["message"]["parts"][0]["text"]

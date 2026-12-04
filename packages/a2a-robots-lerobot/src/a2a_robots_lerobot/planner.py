@@ -10,7 +10,7 @@ from typing import Protocol
 
 import numpy as np
 
-from a2a_robots import FailureCode, Pose
+from a2a_robots import FailureCode, PathCheck, Pose, SafetyLimits
 from a2a_robots.planning import JointTrajectory, PlanError, Planner, interpolate
 
 from .config import ArmSpec
@@ -191,6 +191,7 @@ class LeRobotKinematicsPlanner(Planner):
         position_tolerance_m: float = 0.005,
         orientation_tolerance_rad: float = 0.05,
         ik_max_iters: int = 64,
+        limits: SafetyLimits | None = None,
     ) -> None:
         if not arms:
             raise ValueError("at least one arm spec must be provided")
@@ -209,6 +210,7 @@ class LeRobotKinematicsPlanner(Planner):
         self._max_joint_delta_rad = max_joint_delta_rad
         self._position_tolerance_m = position_tolerance_m
         self._orientation_tolerance_rad = orientation_tolerance_rad
+        self._limits = limits
 
         provided = dict(solvers or {})
         self._solvers: dict[str, KinematicsSolver] = {}
@@ -231,6 +233,14 @@ class LeRobotKinematicsPlanner(Planner):
                 raise ValueError(
                     f"hand {hand!r} needs either ArmSpec.urdf_path or an entry in solvers"
                 )
+
+    @property
+    def path_check(self) -> PathCheck:
+        return PathCheck.EE_WORKSPACE
+
+    def set_limits(self, limits: SafetyLimits | None) -> None:
+        """Configure effective workspace/zone and speed limits checked along planned paths."""
+        self._limits = limits
 
     def forward_pose(self, hand: str, q_rad: Sequence[float], frame: str | None = None) -> Pose:
         """Compute the world-frame ``Pose`` for ``hand`` at radian joint angles ``q_rad``."""
@@ -289,6 +299,17 @@ class LeRobotKinematicsPlanner(Planner):
                     "joint solution requires too large a joint step",
                 )
 
-        speeds = [self._max_speed_rad_s] * len(joints)
+        max_speed = self._max_speed_rad_s
+        if self._limits is not None and self._limits.max_speed_rad_s is not None:
+            max_speed = min(max_speed, self._limits.max_speed_rad_s)
+        speeds = [max_speed] * len(joints)
         points = interpolate(q0, goal, speeds, dt)
+        if self._limits is not None and self._limits.workspace is not None:
+            frame = target.frame or self._frame
+            for point in points:
+                refusal = self._limits.check_pose(self.forward_pose(hand, point, frame))
+                if refusal is not None:
+                    raise PlanError(
+                        refusal[0], f"planned trajectory leaves safe workspace: {refusal[1]}"
+                    )
         return JointTrajectory(joints, tuple(points), dt)

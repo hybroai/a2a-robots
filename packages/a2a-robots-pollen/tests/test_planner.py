@@ -5,7 +5,7 @@ import time
 import numpy as np
 import pytest
 
-from a2a_robots import FailureCode, Pose
+from a2a_robots import BoxZone, FailureCode, PathCheck, Pose, SafetyLimits, Workspace
 from a2a_robots.planning import JointTrajectory, PlanError, Planner
 from a2a_robots_pollen import (
     FakeReachySDK,
@@ -202,3 +202,35 @@ def test_far_ik_configuration_is_rejected():
 
     assert exc_info.value.failure_code is FailureCode.UNREACHABLE
     assert "joint step" in exc_info.value.detail
+
+
+def test_planner_checks_intermediate_ee_poses_against_configured_limits():
+    reachy = FakeReachySDK()
+    assert reachy.r_arm is not None
+    joints = hand_joints("right")
+    q0 = reachy.r_arm.get_current_positions(degrees=False)
+    start = dict(zip(joints, q0, strict=True))
+    start_pose = matrix_to_pose(reachy.r_arm.forward_kinematics(q0, degrees=False), "world")
+    target = _offset_pose(start_pose, dx=0.04)
+
+    planner = Reachy2Planner({"right": reachy.r_arm})
+    assert planner.path_check is PathCheck.EE_WORKSPACE
+    mid_x = start_pose.position[0] + 0.02
+    mid_y = start_pose.position[1]
+    mid_z = start_pose.position[2]
+    planner.set_limits(
+        SafetyLimits(
+            workspace=Workspace("world", (-0.5, -0.8, -0.5), (0.8, 0.8, 0.8)),
+            keep_out_zones=(
+                BoxZone(
+                    "mid_barrier",
+                    (mid_x - 0.005, mid_y - 0.1, mid_z - 0.1),
+                    (mid_x + 0.005, mid_y + 0.1, mid_z + 0.1),
+                ),
+            ),
+        )
+    )
+    with pytest.raises(PlanError) as exc_info:
+        planner.plan("right", start, target, 0.02)
+    assert exc_info.value.failure_code is FailureCode.OUT_OF_WORKSPACE
+    assert "mid_barrier" in exc_info.value.detail

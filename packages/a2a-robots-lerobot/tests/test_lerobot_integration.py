@@ -30,7 +30,7 @@ else:
     from lerobot.robots.koch_follower import KochFollower, KochFollowerConfig
     from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
-from a2a_robots import Pose, RobotAdapter, SafetyLimits, Workspace  # noqa: E402
+from a2a_robots import PathCheck, Pose, RobotAdapter, SafetyLimits, Workspace  # noqa: E402
 from a2a_robots.skills import parse_request  # noqa: E402
 from a2a_robots_lerobot import (  # noqa: E402
     SO_ARM_JOINTS,
@@ -200,7 +200,12 @@ async def test_placo_kinematics_and_real_robot_subclass_end_to_end(tmp_path: Pat
         max_step_m=0.05,
         max_step_rad=0.5,
     )
-    adapter = RobotAdapter(backend, limits, name="SO101 Placo")
+    adapter = RobotAdapter(
+        backend,
+        limits,
+        name="SO101 Placo",
+        require_path_check=PathCheck.EE_WORKSPACE,
+    )
 
     obs_before = backend.observe()["right"].pose
     target = Pose(

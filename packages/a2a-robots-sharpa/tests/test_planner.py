@@ -6,7 +6,7 @@ import mujoco
 import numpy as np
 import pytest
 
-from a2a_robots import FailureCode, Pose
+from a2a_robots import BoxZone, FailureCode, PathCheck, Pose, SafetyLimits, Workspace
 from a2a_robots.planning import JointTrajectory, PlanError, Planner
 from a2a_robots_sharpa import Chain, MujocoPlanner, SharpaMujocoBackend, load_model
 
@@ -55,7 +55,7 @@ def test_path_through_an_obstacle_is_refused_before_anything_moves():
 
     outcome = b.move_to("right", Pose("world", (0.05, 0.15, 0.0), IDENTITY), threading.Event())
 
-    assert outcome.failure_code is FailureCode.UNREACHABLE
+    assert outcome.failure_code is FailureCode.COLLISION
     assert outcome.detail == "the path collides with block"
     assert position(b) == pytest.approx(before)
 
@@ -63,7 +63,7 @@ def test_path_through_an_obstacle_is_refused_before_anything_moves():
 def test_the_other_hand_is_an_obstacle():
     b = SharpaMujocoBackend(model(), realtime=False)
     outcome = b.move_to("left", Pose("world", (0.0, 0.12, 0.0), IDENTITY), threading.Event())
-    assert outcome.failure_code is FailureCode.UNREACHABLE
+    assert outcome.failure_code is FailureCode.COLLISION
     assert "right_palm" in outcome.detail
 
 
@@ -133,3 +133,57 @@ def test_a_trajectory_for_other_joints_is_rejected():
     b = SharpaMujocoBackend(model(), realtime=False, planner=planner)
     with pytest.raises(ValueError, match="planner returned joints"):
         b.move_to("right", Pose("world", (0.01, 0.15, 0.0), IDENTITY), threading.Event())
+
+
+def test_mujoco_planner_reports_collision_path_check():
+    m = model()
+    planner = MujocoPlanner(m, {"right": Chain("right_hand_C_MC", BASE)})
+    assert planner.path_check is PathCheck.COLLISION
+
+
+def test_plan_path_chains_waypoints_with_optional_blending():
+    m = model()
+    planner = MujocoPlanner(m, {"right": Chain("right_hand_C_MC", BASE)}, max_speed_m_s=0.05)
+    waypoints = [
+        Pose("world", (0.04, 0.15, 0.0), IDENTITY),
+        Pose("world", (0.04, 0.15, 0.005), IDENTITY),
+        Pose("world", (0.04, 0.15, 0.045), IDENTITY),
+    ]
+    unblended = planner.plan_path("right", start(m), waypoints, 0.02, blend_radius_m=0.0)
+    blended = planner.plan_path("right", start(m), waypoints, 0.02, blend_radius_m=0.01)
+
+    assert unblended.points[-1] == pytest.approx(blended.points[-1], abs=1e-5)
+    assert len(blended.points) < len(unblended.points)
+    prev = (0.0,) * 6
+    for point in blended.points:
+        for i in range(3):
+            assert abs(point[i] - prev[i]) / 0.02 <= 0.05 * 1.01
+        prev = point
+
+
+def test_move_path_refuses_later_colliding_segment_before_anything_moves():
+    b = SharpaMujocoBackend(model(OBSTACLE), realtime=False)
+    before = position(b)
+    waypoints = [
+        Pose("world", (0.0, 0.15, 0.01), IDENTITY),  # clear
+        Pose("world", (0.05, 0.15, 0.0), IDENTITY),  # collides with block
+    ]
+
+    outcome = b.move_path("right", waypoints, threading.Event())
+
+    assert outcome.failure_code is FailureCode.COLLISION
+    assert "block" in (outcome.detail or "")
+    assert position(b) == pytest.approx(before)
+
+
+def test_plan_checks_configured_keep_out_zone_along_intermediate_points():
+    m = model()
+    limits = SafetyLimits(
+        workspace=Workspace("world", (-0.3, -0.5, -0.3), (0.3, 0.5, 0.3)),
+        keep_out_zones=(BoxZone("pillar", (0.008, 0.14, -0.01), (0.012, 0.16, 0.01)),),
+    )
+    planner = MujocoPlanner(m, {"right": Chain("right_hand_C_MC", BASE)}, limits=limits)
+    with pytest.raises(PlanError) as exc_info:
+        planner.plan("right", start(m), Pose("world", (0.02, 0.15, 0.0), IDENTITY), 0.02)
+    assert exc_info.value.failure_code is FailureCode.OUT_OF_WORKSPACE
+    assert "pillar" in exc_info.value.detail

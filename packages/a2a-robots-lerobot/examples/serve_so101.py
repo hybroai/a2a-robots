@@ -11,7 +11,7 @@ import argparse
 import os
 from pathlib import Path
 
-from a2a_robots import RobotAdapter, SafetyLimits, Workspace, serve_robot
+from a2a_robots import PathCheck, RobotAdapter, SafetyLimits, Workspace, serve_robot
 from a2a_robots_lerobot import FakeLeRobot, LeRobotArmBackend, so101_arms
 
 
@@ -55,6 +55,8 @@ def build_adapter(
         limits,
         name="LeRobot SO-101",
         description="SO-101 follower arm controlled via Hugging Face LeRobot.",
+        # LeRobotKinematicsPlanner checks intermediate EE workspace poses, not 3D scene collisions.
+        require_path_check=PathCheck.EE_WORKSPACE,
     )
 
 

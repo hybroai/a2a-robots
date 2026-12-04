@@ -30,12 +30,17 @@ The offline fake path is what unit tests exercise by default. Integration covera
 Or in Python:
 
 ```python
-from a2a_robots import RobotAdapter, SafetyLimits, Workspace, serve_robot
+from a2a_robots import PathCheck, RobotAdapter, SafetyLimits, Workspace, serve_robot
 from a2a_robots_pollen import Reachy2Backend, connect
 
 backend = Reachy2Backend(connect("localhost"))
 limits = SafetyLimits(workspace=Workspace("world", (-0.5, -0.8, -0.5), (0.8, 0.8, 0.8)))
-adapter = RobotAdapter(backend, limits, name="Reachy 2")
+adapter = RobotAdapter(
+    backend,
+    limits,
+    name="Reachy 2",
+    require_path_check=PathCheck.EE_WORKSPACE,
+)
 serve_robot(adapter, port=9100)
 ```
 
