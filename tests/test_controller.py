@@ -740,8 +740,18 @@ async def test_multi_tool_selection_tracks_tcp_steps_and_reports_active_tool():
     assert backend.last_tool == "cup_b"
     assert res.tool == {"right": "cup_b"}
     assert res.final_pose["right"]["position"] == pytest.approx([0.42, 0.1, 0.1], abs=1e-6)
-    # Underlying active tool cup_a moved to (0.32, 0.1, 0.1).
-    assert right_position(backend) == pytest.approx((0.32, 0.1, 0.1), abs=1e-6)
+    # Subsequent observe stays consistent with the switched active tool (no flip/jump).
+    obs = await controller.run(req("observe"), "t1b")
+    assert obs.tool == {"right": "cup_b"}
+    assert obs.final_pose["right"]["position"] == pytest.approx([0.42, 0.1, 0.1], abs=1e-6)
+    assert right_position(backend) == pytest.approx((0.42, 0.1, 0.1), abs=1e-6)
+
+    # A follow-up move_to omitting tool continues using the live active tool (cup_b).
+    follow = await controller.run(req("move_to", hand="right", pose=pose(0.43, 0.1, 0.1)), "t1c")
+    assert follow.success is True
+    assert backend.last_tool == "cup_b"
+    assert follow.tool == {"right": "cup_b"}
+    assert follow.final_pose["right"]["position"] == pytest.approx([0.43, 0.1, 0.1], abs=1e-6)
 
     # Unknown tool fails with RequestError before moving.
     with pytest.raises(RequestError, match="unknown tool"):
@@ -749,22 +759,50 @@ async def test_multi_tool_selection_tracks_tcp_steps_and_reports_active_tool():
             req("move_to", hand="right", pose=pose(0.42, 0.1, 0.1), tool="weld_torch"), "t2"
         )
 
-    # Missing frames_revision on live SafetyState is not treated as drift.
+    # Missing frames_revision on live SafetyState is not treated as drift; switching back
+    # to cup_a converts (0.43, 0.1, 0.1) -> (0.33, 0.1, 0.1), so (0.34, 0.1, 0.1) is +0.01 m.
     backend.current_safety_state = SafetyState(mode=SafetyMode.NORMAL)
-    assert (
-        await controller.run(
-            req("move_to", hand="right", pose=pose(0.33, 0.1, 0.1), tool="cup_a"), "t3"
-        )
-    ).success is True
+    back = await controller.run(
+        req("move_to", hand="right", pose=pose(0.34, 0.1, 0.1), tool="cup_a"), "t3"
+    )
+    assert back.success is True
+    assert back.tool == {"right": "cup_a"}
+    assert (await controller.run(req("observe"), "t3b")).tool == {"right": "cup_a"}
 
     # Changed frames_revision triggers SAFETY_STOPPED before motion; observe stays allowed.
     backend.current_safety_state = SafetyState(mode=SafetyMode.NORMAL, frames_revision="frames-2")
     drifted = await controller.run(
-        req("move_to", hand="right", pose=pose(0.34, 0.1, 0.1), tool="cup_a"), "t4"
+        req("move_to", hand="right", pose=pose(0.35, 0.1, 0.1), tool="cup_a"), "t4"
     )
     assert drifted.failure_code is FailureCode.SAFETY_STOPPED
     assert "frame configuration changed" in (drifted.detail or "")
     assert (await controller.run(req("observe"), "t5")).success is True
+
+
+async def test_adapter_frames_revision_does_not_trigger_controller_drift():
+    """Adapter-only frames revision is displayed on the card but does not drive controller drift."""
+    ctrl_frames = FrameCatalog(
+        base_frame="world",
+        tools={"right": (ToolFrame("palm", "tool0"),)},
+        revision=None,
+    )
+    adapter_frames = FrameCatalog(
+        work_frames=(WorkFrame("tray", "world", (0.1, 0.0, 0.0)),),
+        revision="adapter-cell-v1",
+    )
+    backend = FakeBackend(
+        steps=5,
+        step_time_s=0.001,
+        path_check=PathCheck.COLLISION,
+        controller_frames=ctrl_frames,
+        safety_state=SafetyState(mode=SafetyMode.NORMAL, frames_revision="hw-rev-99"),
+    )
+    controller = RobotController(backend, make_limits(max_step_m=0.05), frames=adapter_frames)
+    assert controller.frames.revision == "adapter-cell-v1"
+
+    # Controller had no startup frames revision, so live hw-rev-99 must not falsely block motion.
+    res = await controller.run(req("move_to", hand="right", pose=pose(0.32, 0.1, 0.1)), "t1")
+    assert res.success is True
 
 
 def test_supports_tool_selection_requires_tool_kwarg_at_startup():

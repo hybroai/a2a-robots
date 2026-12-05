@@ -106,23 +106,24 @@ class FakeBackend(RobotBackend):
                 for h, s in self._state.items()
             }
 
-    def _to_active_tool_pose(self, hand: str, target: Pose, tool: str | None) -> Pose:
-        active = self._active_tools.get(hand)
-        if (
-            tool is not None
-            and active is not None
-            and tool != active
-            and self._controller_frames is not None
-        ):
-            return self._controller_frames.convert_tool_pose(hand, target, tool, active)
-        return target
+    def _activate_tool(self, hand: str, tool: str | None) -> None:
+        if tool is None or self._controller_frames is None:
+            return
+        with self._lock:
+            active = self._active_tools.get(hand)
+            if active is not None and tool != active:
+                self._state[hand].pose = self._controller_frames.convert_tool_pose(
+                    hand, self._state[hand].pose, active, tool
+                )
+            self._active_tools[hand] = tool
+            self._state[hand].tool = tool
 
     def move_to(
         self, hand: str, target: Pose, stop: threading.Event, *, tool: str | None = None
     ) -> MotionOutcome:
         self.last_tool = tool
-        active_target = self._to_active_tool_pose(hand, target, tool)
-        return self._move_segment(hand, active_target, stop, step_time_s=self._step_time_s)
+        self._activate_tool(hand, tool)
+        return self._move_segment(hand, target, stop, step_time_s=self._step_time_s)
 
     def move_path(
         self,
@@ -140,10 +141,10 @@ class FakeBackend(RobotBackend):
         if not waypoints:
             raise ValueError("waypoints must not be empty")
         self.last_tool = tool
+        self._activate_tool(hand, tool)
         step_time_s = self._step_time_s / speed_scale
         for waypoint in waypoints:
-            active_target = self._to_active_tool_pose(hand, waypoint, tool)
-            outcome = self._move_segment(hand, active_target, stop, step_time_s=step_time_s)
+            outcome = self._move_segment(hand, waypoint, stop, step_time_s=step_time_s)
             if outcome.failure_code is not None:
                 return outcome
         return MotionOutcome()

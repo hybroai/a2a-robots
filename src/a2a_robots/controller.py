@@ -105,8 +105,9 @@ class RobotController:
             _check_accepts_tool(backend.move_to, f"{type(backend).__name__}.move_to")
             if Skill.MOVE_PATH in supported:
                 _check_accepts_tool(backend.move_path, f"{type(backend).__name__}.move_path")
+        ctrl_frames = backend.controller_frames()
         resolved_frames = resolve_frames(
-            backend.controller_frames(),
+            ctrl_frames,
             frames,
             base_frame=resolved.workspace.frame,
             hands=backend.hands,
@@ -116,6 +117,9 @@ class RobotController:
         self.backend = backend
         self.limits = resolved
         self.frames = resolved_frames
+        # Drift detection compares live SafetyState.frames_revision only against
+        # the controller's own startup revision (never an adapter-only revision).
+        self._controller_frames_revision = ctrl_frames.revision if ctrl_frames is not None else None
         self.require_path_check = require_path_check
         self.backend.configure_limits(self.limits)
         self.backend.configure_frames(self.frames)
@@ -191,7 +195,15 @@ class RobotController:
                 f"{label} {frame_name!r} is unknown; expected one of {sorted(known)}"
             )
 
-    def _resolve_tool(self, hand: str, requested_tool: str | None) -> str | None:
+    def _resolve_tool(
+        self,
+        hand: str,
+        requested_tool: str | None,
+        states: Mapping[str, HandState] | None = None,
+    ) -> str | None:
+        # When supports_tool_selection=False, tool_names(hand) has at most one
+        # startup-configured TCP, so requested_tool asserts that tool name
+        # without forwarding tool= to the backend.
         hand_tools = self.frames.tool_names(hand)
         if requested_tool is not None:
             if not hand_tools:
@@ -202,6 +214,8 @@ class RobotController:
                     f"expected one of {sorted(hand_tools)}"
                 )
             return requested_tool
+        if states is not None and hand in states and states[hand].tool is not None:
+            return states[hand].tool
         return self.frames.active_tools.get(hand)
 
     def _current_pose_for_tool(
@@ -267,9 +281,9 @@ class RobotController:
                         "controller safety configuration changed since startup; restart adapter",
                     )
                 if (
-                    self.frames.revision is not None
+                    self._controller_frames_revision is not None
                     and safety.frames_revision is not None
-                    and safety.frames_revision != self.frames.revision
+                    and safety.frames_revision != self._controller_frames_revision
                 ):
                     return await self._result(
                         request.skill,
@@ -279,15 +293,14 @@ class RobotController:
 
             target_base: Pose | None = None
             waypoints_base: tuple[Pose, ...] | None = None
-            tool_by_hand = (
-                {request.hand: resolved_tool}
-                if request.skill in (Skill.MOVE_TO, Skill.MOVE_PATH) and resolved_tool is not None
-                else None
-            )
+            tool_by_hand: dict[str, str] | None = None
             if request.skill is Skill.MOVE_TO:
                 assert request.pose is not None
                 target_base = self.frames.to_base(request.pose)
                 states = await asyncio.to_thread(self.backend.observe)
+                resolved_tool = self._resolve_tool(request.hand, request.tool, states)
+                if resolved_tool is not None:
+                    tool_by_hand = {request.hand: resolved_tool}
                 current = self._current_pose_for_tool(request.hand, states, resolved_tool)
                 refusal = self.limits.check_move(current, target_base)
                 if refusal is not None:
@@ -310,6 +323,9 @@ class RobotController:
                 assert request.waypoints is not None
                 waypoints_base = tuple(self.frames.to_base(wp) for wp in request.waypoints)
                 states = await asyncio.to_thread(self.backend.observe)
+                resolved_tool = self._resolve_tool(request.hand, request.tool, states)
+                if resolved_tool is not None:
+                    tool_by_hand = {request.hand: resolved_tool}
                 current = self._current_pose_for_tool(request.hand, states, resolved_tool)
                 refusal = self.limits.check_path(current, waypoints_base)
                 if refusal is not None:
