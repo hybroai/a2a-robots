@@ -29,12 +29,6 @@ _EXAMPLE_POSE_2 = {
     "position": [0.40, -0.10, 0.20],
     "orientation": {"quaternion": [1, 0, 0, 0]},
 }
-_EXAMPLE_FIXTURE_POSE = {
-    "frame": "fixture_a",
-    "units": "m",
-    "position": [0.10, 0.05, 0.02],
-    "orientation": {"quaternion": [1, 0, 0, 0]},
-}
 _EXAMPLE_RESULT = (
     '{"skill": "%s", "success": true, "failure_code": null, "detail": null, '
     '"final_pose": {"right": {...}}, "contact": {"right": {...}}, "held": {"right": false}}'
@@ -45,24 +39,14 @@ SAFETY_LIMITS_EXTENSION = "https://github.com/hybroai/a2a-robots/extensions/safe
 FRAMES_EXTENSION = "https://github.com/hybroai/a2a-robots/extensions/frames/v1"
 
 
-def _skill(
-    skill_id: str,
-    description: str,
-    args: dict[str, Any],
-    *,
-    extra_examples: tuple[dict[str, Any], ...] = (),
-) -> dict[str, Any]:
+def _skill(skill_id: str, description: str, args: dict[str, Any]) -> dict[str, Any]:
     request = json.dumps({"skill": skill_id, "args": args})
-    examples = [
-        request,
-        *(json.dumps({"skill": skill_id, "args": extra}) for extra in extra_examples),
-    ]
     return {
         "id": skill_id,
         "name": skill_id,
         "description": f"{description} Request: {request} Response: {_EXAMPLE_RESULT % skill_id}",
         "tags": ["robot"],
-        "examples": examples,
+        "examples": [request],
         "input_modes": [JSON, "text/plain"],
         "output_modes": [JSON, "text/plain"],
     }
@@ -74,7 +58,6 @@ _SKILL_SPECS: dict[Skill, dict[str, Any]] = {
         "Read the pose, contact and held state of every hand. Always allowed. "
         "Optional frame selects any registered work frame from the agent card's frames extension.",
         {},
-        extra_examples=({"frame": "fixture_a"},),
     ),
     Skill.MOVE_TO: _skill(
         "move_to",
@@ -84,7 +67,6 @@ _SKILL_SPECS: dict[Skill, dict[str, Any]] = {
         "the safe workspace, is refused before anything moves. Limits and frames are in the "
         "agent card's safety-limits and frames extensions.",
         {"hand": "right", "pose": _EXAMPLE_POSE},
-        extra_examples=({"hand": "right", "pose": _EXAMPLE_FIXTURE_POSE, "tool": "default"},),
     ),
     Skill.MOVE_PATH: _skill(
         "move_path",
@@ -98,9 +80,6 @@ _SKILL_SPECS: dict[Skill, dict[str, Any]] = {
             "blend_radius_m": 0.01,
             "speed_scale": 1.0,
         },
-        extra_examples=(
-            {"hand": "right", "waypoints": [_EXAMPLE_FIXTURE_POSE], "tool": "default"},
-        ),
     ),
     Skill.OPEN: _skill("open", "Open a hand.", {"hand": "right"}),
     Skill.CLOSE: _skill(
@@ -110,6 +89,42 @@ _SKILL_SPECS: dict[Skill, dict[str, Any]] = {
 }
 
 SKILLS = list(_SKILL_SPECS.values())
+
+
+def _instance_skill_spec(
+    skill: Skill, frames: FrameCatalog, hands: frozenset[str]
+) -> dict[str, Any]:
+    """Copy a base skill spec and attach instance-valid frame/tool examples."""
+    spec = dict(_SKILL_SPECS[skill])
+    examples = list(spec["examples"])
+    base_frame = frames.base_frame or "world"
+    example_hand = "right" if "right" in hands else (sorted(hands)[0] if hands else "right")
+    example_frame = frames.work_frames[0].name if frames.work_frames else base_frame
+    tool_hand = example_hand
+    example_tool = frames.active_tools.get(tool_hand)
+    if example_tool is None:
+        for h in sorted(frames.active_tools):
+            tool_hand = h
+            example_tool = frames.active_tools[h]
+            break
+
+    if skill is Skill.OBSERVE:
+        examples.append(json.dumps({"skill": "observe", "args": {"frame": example_frame}}))
+    elif skill is Skill.MOVE_TO and (frames.work_frames or example_tool is not None):
+        pose_ex = {**_EXAMPLE_POSE, "frame": example_frame}
+        args: dict[str, Any] = {"hand": tool_hand, "pose": pose_ex}
+        if example_tool is not None:
+            args["tool"] = example_tool
+        examples.append(json.dumps({"skill": "move_to", "args": args}))
+    elif skill is Skill.MOVE_PATH and (frames.work_frames or example_tool is not None):
+        pose_ex = {**_EXAMPLE_POSE, "frame": example_frame}
+        args = {"hand": tool_hand, "waypoints": [pose_ex]}
+        if example_tool is not None:
+            args["tool"] = example_tool
+        examples.append(json.dumps({"skill": "move_path", "args": args}))
+
+    spec["examples"] = examples
+    return spec
 
 
 def _limits_extension(limits: SafetyLimits, path_check: PathCheck) -> dict[str, Any]:
@@ -208,7 +223,11 @@ class RobotAdapter(BaseA2AAdapter):
     def get_metadata(self) -> AdapterMetadata:
         backend = self.controller.backend
         supported = backend.supported_skills
-        skills = [spec for skill, spec in _SKILL_SPECS.items() if skill in supported]
+        skills = [
+            _instance_skill_spec(skill, self.controller.frames, backend.hands)
+            for skill in _SKILL_SPECS
+            if skill in supported
+        ]
         return AdapterMetadata(
             name=self._name,
             description=self._description,

@@ -97,6 +97,9 @@ class LeRobotArmBackend(RobotBackend):
         planner: Planner | None = None,
         solvers: Mapping[str, KinematicsSolver] | None = None,
     ) -> None:
+        """When supplying a custom ``planner=``, configure it with matching
+        ``ArmSpec.tool_frame`` offsets so IK matches ``observe()`` and
+        ``controller_frames()``."""
         if not arms:
             raise ValueError("at least one hand must be configured")
         if control_dt <= 0.0:

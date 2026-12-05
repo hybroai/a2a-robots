@@ -85,7 +85,9 @@ class SharpaMujocoBackend(RobotBackend):
         fraction of their range. ``tools`` optionally overrides each hand's TCP
         offset relative to ``<hand>_hand_C_MC``. ``planner`` defaults to a
         ``MujocoPlanner`` on the same model, which checks the path against the
-        simulated scene."""
+        simulated scene; when supplying a custom ``planner=``, configure it with
+        matching ``ToolFrame`` offsets so IK matches ``observe()`` and
+        ``controller_frames()``."""
         hand_names = tuple(hands)
         provided_tools = dict(tools or {})
         unknown_tool_hands = set(provided_tools) - set(hand_names)

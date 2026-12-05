@@ -44,12 +44,9 @@ class SkillCancelled(Exception):
 def _check_accepts_tool(method: object, name: str) -> None:
     params = inspect.signature(method).parameters  # type: ignore[arg-type]
     tool_param = params.get("tool")
-    accepts_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-    if not accepts_kw and (
-        tool_param is None or tool_param.kind is inspect.Parameter.POSITIONAL_ONLY
-    ):
+    if tool_param is None or tool_param.kind is inspect.Parameter.POSITIONAL_ONLY:
         raise ValueError(
-            f"{name} must accept keyword argument 'tool' when supports_tool_selection=True"
+            f"{name} must accept explicit keyword argument 'tool' when supports_tool_selection=True"
         )
 
 
@@ -214,7 +211,7 @@ class RobotController:
                     f"expected one of {sorted(hand_tools)}"
                 )
             return requested_tool
-        if states is not None and hand in states and states[hand].tool is not None:
+        if states is not None and hand in states and states[hand].tool in hand_tools:
             return states[hand].tool
         return self.frames.active_tools.get(hand)
 
@@ -293,20 +290,15 @@ class RobotController:
 
             target_base: Pose | None = None
             waypoints_base: tuple[Pose, ...] | None = None
-            tool_by_hand: dict[str, str] | None = None
             if request.skill is Skill.MOVE_TO:
                 assert request.pose is not None
                 target_base = self.frames.to_base(request.pose)
                 states = await asyncio.to_thread(self.backend.observe)
                 resolved_tool = self._resolve_tool(request.hand, request.tool, states)
-                if resolved_tool is not None:
-                    tool_by_hand = {request.hand: resolved_tool}
                 current = self._current_pose_for_tool(request.hand, states, resolved_tool)
                 refusal = self.limits.check_move(current, target_base)
                 if refusal is not None:
-                    return await self._result(
-                        request.skill, *refusal, limits=True, tool_by_hand=tool_by_hand
-                    )
+                    return await self._result(request.skill, *refusal, limits=True)
                 if self.backend.supports_tool_selection:
                     call = functools.partial(
                         self.backend.move_to,
@@ -324,17 +316,11 @@ class RobotController:
                 waypoints_base = tuple(self.frames.to_base(wp) for wp in request.waypoints)
                 states = await asyncio.to_thread(self.backend.observe)
                 resolved_tool = self._resolve_tool(request.hand, request.tool, states)
-                if resolved_tool is not None:
-                    tool_by_hand = {request.hand: resolved_tool}
                 current = self._current_pose_for_tool(request.hand, states, resolved_tool)
                 refusal = self.limits.check_path(current, waypoints_base)
                 if refusal is not None:
                     return await self._result(
-                        request.skill,
-                        *refusal,
-                        limits=True,
-                        path_limits=True,
-                        tool_by_hand=tool_by_hand,
+                        request.skill, *refusal, limits=True, path_limits=True
                     )
                 if self.backend.supports_tool_selection:
                     call = functools.partial(
@@ -378,12 +364,7 @@ class RobotController:
                     self._commanded[request.hand] = (resolved_tool, target_base)
                 elif request.skill is Skill.MOVE_PATH and waypoints_base is not None:
                     self._commanded[request.hand] = (resolved_tool, waypoints_base[-1])
-            return await self._result(
-                request.skill,
-                outcome.failure_code,
-                outcome.detail,
-                tool_by_hand=tool_by_hand,
-            )
+            return await self._result(request.skill, outcome.failure_code, outcome.detail)
         finally:
             self._busy_task = None
             self._cancelled.discard(key)
@@ -446,7 +427,6 @@ class RobotController:
         limits: bool = False,
         path_limits: bool = False,
         frame: str | None = None,
-        tool_by_hand: Mapping[str, str] | None = None,
     ) -> SkillResult:
         states = await asyncio.to_thread(self.backend.observe)
         safety = await asyncio.to_thread(self.backend.safety_state)
@@ -458,16 +438,6 @@ class RobotController:
         for hand, state in states.items():
             pose = state.pose
             hand_tool = state.tool or self.frames.active_tools.get(hand)
-            if tool_by_hand and hand in tool_by_hand:
-                req_tool = tool_by_hand[hand]
-                if (
-                    hand_tool is not None
-                    and req_tool != hand_tool
-                    and req_tool in self.frames.tool_names(hand)
-                    and hand_tool in self.frames.tool_names(hand)
-                ):
-                    pose = self.frames.convert_tool_pose(hand, pose, hand_tool, req_tool)
-                    hand_tool = req_tool
             if frame is not None:
                 pose = self.frames.from_base(pose, frame)
             final_pose[hand] = pose.to_dict()

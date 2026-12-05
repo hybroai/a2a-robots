@@ -110,7 +110,10 @@ class Reachy2Backend(RobotBackend):
         opening, so a lag lasting between the two durations that then catches up
         in empty air also reads as ``slipped``. ``grasp_opening_tol_pct`` is how
         far the measured opening may drift from the opening recorded at grasp
-        settle before ``held`` clears and ``hold`` stops re-commanding a squeeze."""
+        settle before ``held`` clears and ``hold`` stops re-commanding a squeeze.
+        When supplying a custom ``planner=`` alongside ``tools=``, configure the
+        planner with matching ``ToolFrame`` offsets so IK matches ``observe()``
+        and ``controller_frames()``."""
         if hasattr(reachy, "is_connected") and not reachy.is_connected():
             raise ConnectionError("Reachy SDK instance is not connected")
         if control_dt <= 0.0:

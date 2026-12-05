@@ -814,5 +814,50 @@ def test_supports_tool_selection_requires_tool_kwarg_at_startup():
         def move_to(self, hand, target, stop):  # missing 'tool' kwarg
             return super().move_to(hand, target, stop)
 
-    with pytest.raises(ValueError, match="must accept keyword argument 'tool'"):
+    class BareKwargsBackend(FakeBackend):
+        @property
+        def supports_tool_selection(self) -> bool:
+            return True
+
+        def move_to(self, hand, target, stop, **kwargs):  # bare **kwargs without explicit 'tool'
+            return super().move_to(hand, target, stop)
+
+    with pytest.raises(ValueError, match="must accept explicit keyword argument 'tool'"):
         RobotController(BadMultiToolBackend(), make_limits(), require_path_check=PathCheck.NONE)
+    with pytest.raises(ValueError, match="must accept explicit keyword argument 'tool'"):
+        RobotController(BareKwargsBackend(), make_limits(), require_path_check=PathCheck.NONE)
+
+
+async def test_refused_multi_tool_move_reports_live_active_tool_and_pose():
+    """Pre-motion refusal must report the live active tool/pose, never the unswitched request."""
+    tool_a = ToolFrame("cup_a", "tool0", (0.0, 0.0, 0.10))
+    tool_b = ToolFrame("cup_b", "tool0", (0.10, 0.0, 0.10))
+    ctrl_frames = FrameCatalog(
+        base_frame="world",
+        tools={"right": (tool_a, tool_b)},
+        active_tools={"right": "cup_a"},
+    )
+    backend = FakeBackend(
+        steps=5,
+        step_time_s=0.001,
+        path_check=PathCheck.COLLISION,
+        controller_frames=ctrl_frames,
+        supports_tool_selection=True,
+    )
+    controller = RobotController(backend, make_limits(max_step_m=0.05))
+
+    # cup_a starts at (0.30, 0.1, 0.1) so cup_b is at (0.40, 0.1, 0.1).
+    # Target (0.50, 0.1, 0.1) for cup_b is +0.10 m (> max_step_m=0.05) -> refused before moving.
+    refused = await controller.run(
+        req("move_to", hand="right", pose=pose(0.50, 0.1, 0.1), tool="cup_b"), "t1"
+    )
+    assert refused.failure_code is FailureCode.STEP_TOO_LARGE
+    assert backend.last_tool is None
+    assert refused.tool == {"right": "cup_a"}
+    assert refused.final_pose["right"]["position"] == pytest.approx([0.30, 0.1, 0.1], abs=1e-6)
+
+    # A subsequent move omitting tool still targets live cup_a safely from (0.30, 0.1, 0.1).
+    ok = await controller.run(req("move_to", hand="right", pose=pose(0.32, 0.1, 0.1)), "t2")
+    assert ok.success is True
+    assert ok.tool == {"right": "cup_a"}
+    assert ok.final_pose["right"]["position"] == pytest.approx([0.32, 0.1, 0.1], abs=1e-6)

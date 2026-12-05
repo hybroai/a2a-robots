@@ -229,11 +229,12 @@ async def test_agent_card_lists_skills_with_examples_and_json_modes(client):
         assert json.loads(skill["examples"][0])["skill"] == skill["id"]
         assert "Request:" in skill["description"] and "Response:" in skill["description"]
     observe_examples = [json.loads(ex) for ex in skills["observe"]["examples"]]
-    assert any("frame" in ex["args"] for ex in observe_examples)
+    assert any(ex["args"].get("frame") == "world" for ex in observe_examples)
+    # Bare robot with no configured tools/work frames must not invent nonexistent tool/frame names.
     move_to_examples = [json.loads(ex) for ex in skills["move_to"]["examples"]]
-    assert any("tool" in ex["args"] for ex in move_to_examples)
+    assert all("tool" not in ex["args"] for ex in move_to_examples)
     move_path_examples = [json.loads(ex) for ex in skills["move_path"]["examples"]]
-    assert any("tool" in ex["args"] for ex in move_path_examples)
+    assert all("tool" not in ex["args"] for ex in move_path_examples)
 
 
 async def test_agent_card_states_the_limits_in_an_extension(client):
@@ -330,6 +331,23 @@ async def test_agent_card_reflects_controller_limits_and_live_safety_state():
             0.0,
             0.145,
         ]
+
+        # Skill examples use the robot's actual registered work frame and tool name.
+        card_skills = {s["id"]: s for s in card["skills"]}
+        assert any(
+            json.loads(ex)["args"].get("frame") == "fixture_a"
+            for ex in card_skills["observe"]["examples"]
+        )
+        assert any(
+            json.loads(ex)["args"].get("tool") == "suction_cup"
+            and json.loads(ex)["args"]["pose"]["frame"] == "fixture_a"
+            for ex in card_skills["move_to"]["examples"]
+        )
+        assert any(
+            json.loads(ex)["args"].get("tool") == "suction_cup"
+            and json.loads(ex)["args"]["waypoints"][0]["frame"] == "fixture_a"
+            for ex in card_skills["move_path"]["examples"]
+        )
 
         obs = result_of((await rpc(http, "message/send", message(data_part("observe"))))["result"])
         assert obs["safety"] == {
