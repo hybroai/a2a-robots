@@ -316,6 +316,9 @@ class RobotController:
         limits_dict = self.limits.as_dict(path=path_limits) if limits else None
         if limits_dict == {}:
             limits_dict = None
+        configurations = {
+            hand: s.configuration for hand, s in states.items() if s.configuration is not None
+        }
         return SkillResult(
             skill=skill,
             success=failure_code is None,
@@ -324,6 +327,7 @@ class RobotController:
             final_pose={hand: s.pose.to_dict() for hand, s in states.items()},
             contact={hand: dict(s.contact) for hand, s in states.items()},
             held={hand: s.held for hand, s in states.items()},
+            configuration=configurations or None,
             limits=limits_dict,
             safety=safety.to_dict() if safety is not None else None,
         )

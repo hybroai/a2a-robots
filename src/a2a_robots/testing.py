@@ -160,6 +160,7 @@ class BackendContract:
             norm = math.sqrt(sum(q * q for q in state.pose.orientation))
             assert abs(norm - 1) < 1e-3, f"{hand}: orientation is not a unit quaternion"
             assert isinstance(state.held, bool)
+            assert state.configuration is None or isinstance(state.configuration, str)
             assert all(isinstance(k, str) and v >= 0 for k, v in state.contact.items())
 
     def test_move_to_reaches_the_target(self) -> None:
@@ -196,6 +197,8 @@ class BackendContract:
         outcome = backend.move_path(hand, waypoints, threading.Event())
         assert outcome.failure_code in {
             FailureCode.UNREACHABLE,
+            FailureCode.SINGULARITY,
+            FailureCode.CONFIGURATION_CHANGE,
             FailureCode.COLLISION,
             FailureCode.OUT_OF_WORKSPACE,
         }, f"unexpected outcome for invalid path: {outcome}"

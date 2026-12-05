@@ -110,3 +110,57 @@ def interpolate(
         blend = s**3 * (10 - 15 * s + 6 * s**2)
         points.append(tuple(a + (b - a) * blend for a, b in zip(start, goal, strict=True)))
     return points
+
+
+def sample_joint_progress_indices(
+    start: Sequence[float],
+    points: Sequence[Sequence[float]],
+    *,
+    max_samples: int,
+    step_rad: float = 0.2,
+) -> list[int]:
+    """Select bounded trajectory indices spaced evenly in joint progress, ending at the goal.
+
+    Because ``interpolate`` uses a minimum-jerk S-curve that bunches points near
+    the start and end, matching uniform fractions of dominant-joint progress
+    keeps spacing even across joint space while capping evaluations to at most
+    ``max_samples`` checkpoints (always including the final goal point).
+    """
+    if max_samples < 1:
+        raise ValueError("max_samples must be at least 1")
+    if step_rad <= 0.0:
+        raise ValueError("step_rad must be positive")
+    count = len(points)
+    if count <= 1:
+        return list(range(count))
+    goal = points[-1]
+    max_delta = max((abs(b - a) for a, b in zip(start, goal, strict=True)), default=0.0)
+    desired = min(max_samples, max(2, math.ceil(max_delta / step_rad))) if max_delta > 0.0 else 1
+    if count <= desired:
+        return list(range(count))
+    targets = [k / desired for k in range(1, desired)]
+    if not targets:
+        return [count - 1]
+    dom = max(range(len(start)), key=lambda i: abs(goal[i] - start[i]))
+    span = goal[dom] - start[dom]
+    indices: list[int] = []
+    cursor = 0
+    for frac in targets:
+        if cursor >= count - 1:
+            break
+        best_idx = cursor
+        best_err = math.inf
+        for idx in range(cursor, count - 1):
+            progress = (points[idx][dom] - start[dom]) / span
+            err = abs(progress - frac)
+            if err < best_err:
+                best_err = err
+                best_idx = idx
+            elif progress > frac:
+                break
+        if not indices or best_idx != indices[-1]:
+            indices.append(best_idx)
+        cursor = best_idx + 1
+    if not indices or indices[-1] != count - 1:
+        indices.append(count - 1)
+    return indices

@@ -70,6 +70,8 @@ class SharpaMujocoBackend(RobotBackend):
         position_tolerance_m: float = 0.002,
         orientation_tolerance_rad: float = 0.02,
         grasp_closure: float = 0.6,
+        max_joint_delta_rad: float | None = 1.0,
+        min_singular_value: float | None = 1e-2,
         planner: Planner | None = None,
     ) -> None:
         """``realtime`` paces the simulation to wall-clock time; tests turn it off.
@@ -89,6 +91,8 @@ class SharpaMujocoBackend(RobotBackend):
         self._planner = planner or MujocoPlanner(
             model,
             {name: Chain(f"{name}_hand_C_MC", h.base_joints) for name, h in self._hands.items()},
+            max_joint_delta_rad=max_joint_delta_rad,
+            min_singular_value=min_singular_value,
         )
         self._lock = threading.Lock()
         with self._lock:

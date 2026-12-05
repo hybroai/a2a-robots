@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
 
 from a2a_robots import FailureCode, PathCheck, Pose, SafetyLimits
-from a2a_robots.planning import JointTrajectory, PlanError, Planner, interpolate
+from a2a_robots.planning import (
+    JointTrajectory,
+    PlanError,
+    Planner,
+    interpolate,
+    sample_joint_progress_indices,
+)
 
 ARM_JOINTS: tuple[str, ...] = (
     "shoulder_pitch",
@@ -121,6 +127,7 @@ class Reachy2Planner(Planner):
         frame: str = "world",
         max_speed_rad_s: float = 0.25,
         max_joint_delta_rad: float = 1.0,
+        min_singular_value: float | None = 1e-3,
         position_tolerance_m: float = 0.005,
         orientation_tolerance_rad: float = 0.05,
         limits: SafetyLimits | None = None,
@@ -128,15 +135,23 @@ class Reachy2Planner(Planner):
         """``max_joint_delta_rad`` rejects IK solutions that jump farther than this
         on any joint from the start configuration. Adapter Cartesian step limits do
         not bound joint travel, so without this an elbow flip or wrist wrap for a
-        small pose step would stream a long arc with ``check_positions=False``."""
+        small pose step would stream a long arc with ``check_positions=False``.
+
+        ``min_singular_value`` guards the smallest singular value of the 6x7
+        finite-difference geometric Jacobian, which mixes translational (m/rad)
+        and rotational (rad/rad) rows and therefore scales with arm link length
+        (default ``1e-3`` for Reachy 2; pass ``None`` to disable)."""
         if max_speed_rad_s <= 0.0:
             raise ValueError("max_speed_rad_s must be positive")
         if max_joint_delta_rad <= 0.0:
             raise ValueError("max_joint_delta_rad must be positive")
+        if min_singular_value is not None and min_singular_value <= 0.0:
+            raise ValueError("min_singular_value must be positive")
         self._arms = dict(arms)
         self._frame = frame
         self._max_speed_rad_s = max_speed_rad_s
         self._max_joint_delta_rad = max_joint_delta_rad
+        self._min_singular_value = min_singular_value
         self._position_tolerance_m = position_tolerance_m
         self._orientation_tolerance_rad = orientation_tolerance_rad
         self._limits = limits
@@ -187,8 +202,8 @@ class Reachy2Planner(Planner):
         for start_q, goal_q in zip(q0, goal, strict=True):
             if abs(goal_q - start_q) > self._max_joint_delta_rad:
                 raise PlanError(
-                    FailureCode.UNREACHABLE,
-                    "joint solution requires too large a joint step",
+                    FailureCode.CONFIGURATION_CHANGE,
+                    "joint solution requires a configuration change (joint step too large)",
                 )
 
         max_speed = self._max_speed_rad_s
@@ -196,6 +211,8 @@ class Reachy2Planner(Planner):
             max_speed = min(max_speed, self._limits.max_speed_rad_s)
         speeds = [max_speed] * len(joints)
         points = interpolate(q0, goal, speeds, dt)
+        if self._min_singular_value is not None:
+            self._check_path_singularities(arm, q0, points)
         if self._limits is not None and self._limits.workspace is not None:
             frame = target.frame or self._frame
             for point in points:
@@ -208,3 +225,92 @@ class Reachy2Planner(Planner):
                         refusal[0], f"planned trajectory leaves safe workspace: {refusal[1]}"
                     )
         return JointTrajectory(joints, tuple(points), dt)
+
+    @staticmethod
+    def _sigma_min(arm: Any, q_rad: Sequence[float], *, eps: float = 1e-4) -> float:
+        try:
+            t0 = np.asarray(arm.forward_kinematics(list(q_rad), degrees=False), dtype=np.float64)
+        except (ValueError, RuntimeError) as exc:
+            raise PlanError(
+                FailureCode.UNREACHABLE, "forward kinematics failed during singularity check"
+            ) from exc
+        p0 = t0[:3, 3]
+        r0 = t0[:3, :3]
+        n = len(q_rad)
+        jac = np.zeros((6, n), dtype=np.float64)
+        for j in range(n):
+            q_step = [float(v) for v in q_rad]
+            q_step[j] += eps
+            sign = 1.0
+            try:
+                t1 = np.asarray(arm.forward_kinematics(q_step, degrees=False), dtype=np.float64)
+            except (ValueError, RuntimeError):
+                q_step[j] = float(q_rad[j]) - eps
+                sign = -1.0
+                try:
+                    t1 = np.asarray(arm.forward_kinematics(q_step, degrees=False), dtype=np.float64)
+                except (ValueError, RuntimeError) as exc:
+                    raise PlanError(
+                        FailureCode.UNREACHABLE,
+                        "forward kinematics failed during singularity check",
+                    ) from exc
+            jac[:3, j] = sign * (t1[:3, 3] - p0) / eps
+            dr = (t1[:3, :3] @ r0.T) if sign > 0.0 else (r0 @ t1[:3, :3].T)
+            jac[3:6, j] = (
+                0.5
+                * np.array(
+                    [dr[2, 1] - dr[1, 2], dr[0, 2] - dr[2, 0], dr[1, 0] - dr[0, 1]],
+                    dtype=np.float64,
+                )
+                / eps
+            )
+        return float(np.linalg.svd(jac, compute_uv=False)[-1])
+
+    def _check_path_singularities(
+        self, arm: Any, q0: Sequence[float], points: Sequence[tuple[float, ...]]
+    ) -> None:
+        threshold = self._min_singular_value
+        assert threshold is not None
+        # Zero-motion no-ops (re-commanding the current singular pose) do not move
+        # joints or worsen conditioning; allow them while still refusing non-zero
+        # sideways moves that remain near a singularity.
+        if all(
+            max((abs(b - a) for a, b in zip(q0, pt, strict=True)), default=0.0) <= 1e-4
+            for pt in points
+        ):
+            return
+        # Keep gRPC forward_kinematics RPC count bounded: sample evenly in joint
+        # progress (at most 5 checkpoints, ~0.2 rad spacing, ending at the goal)
+        # and evaluate q0 lazily only if any sample falls below threshold.
+        # Note: discrete sampling caps RPC latency at <=40 calls but can step
+        # over very narrow singular bands between checkpoints.
+        sample_indices = sample_joint_progress_indices(q0, points, max_samples=5, step_rad=0.2)
+        sigmas = [self._sigma_min(arm, points[i]) for i in sample_indices]
+        if all(s >= threshold for s in sigmas):
+            return
+        sigma_start = self._sigma_min(arm, q0)
+        escaped = sigma_start >= threshold
+        for idx, sigma in enumerate(sigmas):
+            is_final = idx == len(sigmas) - 1
+            if escaped:
+                if sigma < threshold:
+                    raise PlanError(
+                        FailureCode.SINGULARITY,
+                        f"planned path passes too close to a kinematic singularity "
+                        f"(min singular value {sigma:.4f} < {threshold})",
+                    )
+            else:
+                if sigma < sigma_start - 1e-6:
+                    raise PlanError(
+                        FailureCode.SINGULARITY,
+                        f"planned path moves deeper into a kinematic singularity "
+                        f"(min singular value {sigma:.4f} < {sigma_start:.4f})",
+                    )
+                if sigma >= threshold:
+                    escaped = True
+                elif is_final and sigma <= sigma_start + 1e-6:
+                    raise PlanError(
+                        FailureCode.SINGULARITY,
+                        f"target remains near a kinematic singularity "
+                        f"(min singular value {sigma:.4f} < {threshold})",
+                    )

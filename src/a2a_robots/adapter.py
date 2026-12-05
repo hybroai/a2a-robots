@@ -65,7 +65,8 @@ _SKILL_SPECS: dict[Skill, dict[str, Any]] = {
     Skill.MOVE_PATH: _skill(
         "move_path",
         "Validate and execute a full sequence of Cartesian waypoints for a hand. "
-        "Every segment is checked for reach, workspace, and collision before anything moves; "
+        "Every segment is checked for reach, singularities, configuration continuity, "
+        "workspace, and collision before anything moves; "
         "blend_radius_m (>= 0) and speed_scale (0 < s <= 1) are optional.",
         {
             "hand": "right",

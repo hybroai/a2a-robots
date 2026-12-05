@@ -1,6 +1,6 @@
 import pytest
 
-from a2a_robots.planning import interpolate
+from a2a_robots.planning import interpolate, sample_joint_progress_indices
 
 
 def speeds(points, start, dt):
@@ -25,3 +25,20 @@ def test_interpolate_ends_at_the_goal_and_respects_each_joint_speed():
 
 def test_interpolate_with_no_motion_returns_the_goal_once():
     assert interpolate((0.2, 0.3), (0.2, 0.3), (1.0, 1.0), 0.02) == [(0.2, 0.3)]
+
+
+def test_sample_joint_progress_indices_spaces_evenly_and_respects_cap():
+    start, goal = (0.0, 0.0), (1.0, 0.2)
+    points = interpolate(start, goal, (0.25, 0.25), 0.02)
+    assert len(points) > 150
+
+    indices = sample_joint_progress_indices(start, points, max_samples=5, step_rad=0.2)
+    assert len(indices) == 5
+    assert indices == sorted(set(indices))
+    assert indices[-1] == len(points) - 1
+    progress = [points[i][0] for i in indices]
+    assert progress == pytest.approx([0.2, 0.4, 0.6, 0.8, 1.0], abs=0.02)
+
+    # Zero-motion and short paths degrade cleanly.
+    assert sample_joint_progress_indices(start, [start], max_samples=5, step_rad=0.2) == [0]
+    assert sample_joint_progress_indices(start, [], max_samples=5, step_rad=0.2) == []
