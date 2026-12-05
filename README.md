@@ -52,7 +52,7 @@ A skill that ran but did not succeed, or was refused before moving, is a complet
 | `busy` | Another skill is running, the robot is stopping, or the last motion has not stopped. Nothing moved. |
 | `unreachable` | No kinematic/joint solution reaches the target (IK failed or joint position limits exceeded). Nothing moved. |
 | `singularity` | Target pose or swept path passes too close to a kinematic singularity (e.g. wrist/elbow/shoulder alignment). Nothing moved; tilt or detour slightly around the singular region. |
-| `configuration_change` | IK reaches the target only by switching robot configuration branch (shoulder/elbow/wrist flip, axis turn wrap, or excessive joint jump). Nothing moved; choose an alternate approach/orientation or reposition via a neutral pose. |
+| `configuration_change` | IK reaches the target only by switching robot configuration branch (shoulder/elbow/wrist flip, axis turn wrap, or a joint jump exceeding `max_joint_delta_rad`). Nothing moved; choose an alternate approach/orientation, reposition via a neutral pose, or split a large move into smaller steps. |
 | `collision` | Planned path collides with the scene, fixtures, or robot self. Nothing moved. |
 | `safety_stopped` | Controller safety state blocked or halted motion (e-stop, protective stop, fault, or controller limit revision drift). Check `safety`. |
 | `stopped` | `stop` was requested during the motion. |

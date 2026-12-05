@@ -266,6 +266,10 @@ class Reachy2Backend(RobotBackend):
         with self._lock:
             q0 = self._read_arm_radians(hand)
             start = dict(zip(expected_joints, q0, strict=True))
+        # Release self._lock during planning so concurrent observe() calls do not
+        # block behind gRPC FK/IK RPCs; Reachy2Planner only issues stateless
+        # explicit-q kinematics RPCs over the thread-safe gRPC channel, and all
+        # hardware actuator writes remain serialized under self._lock.
         try:
             trajectory = self._planner.plan(hand, start, target, self._control_dt)
         except PlanError as error:
