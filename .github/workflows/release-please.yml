@@ -1,11 +1,12 @@
 name: Release Please
 
-# On every push to main, release-please opens or updates per-package release PRs
-# that bump the version (pyproject.toml, __init__.py) and CHANGELOG.md from the
-# Conventional Commits merged since the last release. The sync-lock job then
-# commits matching uv.lock files to each open release PR: release-please's TOML
-# updater has not updated uv.lock in practice. Merging a PR creates the
-# {component}-v{version} tag and GitHub Release.
+# On every push to main, release-please opens or updates a single combined
+# release PR covering every package with releasable Conventional Commits since
+# its last release (bumping pyproject.toml, __init__.py, CHANGELOG.md, and
+# .release-please-manifest.json). The sync-lock job then commits matching
+# uv.lock files to the open release PR: release-please's TOML updater has not
+# updated uv.lock in practice. Merging the PR creates a {component}-v{version}
+# tag and GitHub Release for each bumped package.
 #
 # release-please acts with GITHUB_TOKEN, and GitHub starts no workflow for a
 # release that token creates, so publish.yml would never see the release

@@ -33,21 +33,22 @@ backend-only commits do not also bump `a2a-robots`.
      1.0.0, and the major version from 1.0.0 on.
    - `docs:`, `chore:`, `ci:`, `test:` and the other types do not start a release.
 2. **Review the release PR.** After each push to `main`, release-please opens
-   or updates a `chore(main): release <package> X.Y.Z` PR per package that has
-   releasable commits. It bumps the version in that package's `pyproject.toml`,
-   `__init__.py`, and `.release-please-manifest.json`, and updates its
+   or updates a single combined release PR covering every package that has
+   releasable commits (packages without changes stay untouched). For each
+   bumped package, it updates the version in `pyproject.toml`, `__init__.py`,
+   and `.release-please-manifest.json`, and updates that package's
    `CHANGELOG.md`. The workflow then pushes a
    `chore: sync uv.lock with the release version` commit when locks need it.
-   Edit the PR if the changelog needs wording changes.
+   Edit the PR if any changelog needs wording changes.
 
-   CI does not run on these PRs, because GitHub starts no workflows for PRs
+   CI does not run on this PR, because GitHub starts no workflows for PRs
    opened by `GITHUB_TOKEN`. Merge only once each touched `uv.lock` shows the
    new version.
-3. **Merge the release PR.** release-please creates the
-   `{component}-vX.Y.Z` tag and the GitHub Release, then dispatches
-   `publish.yml` on that tag. The workflow runs CI, checks that the tag matches
-   the package version, builds that package, and publishes it to PyPI after a
-   maintainer approves the `pypi` environment deployment.
+3. **Merge the release PR.** release-please creates a `{component}-vX.Y.Z` tag
+   and GitHub Release for each bumped package, then dispatches `publish.yml` on
+   each new tag. The workflow runs CI, checks that the tag matches the package
+   version, builds that package, and publishes it to PyPI after a maintainer
+   approves the `pypi` environment deployment.
 
 If publishing fails, fix the cause and re-run `publish.yml` from the Actions
 tab on the `{component}-vX.Y.Z` tag. A hand run publishes to PyPI only from a

@@ -92,7 +92,7 @@ def test_all_version_locations_agree():
 def test_release_please_config_and_lock_sync():
     config = json.loads((ROOT / "release-please-config.json").read_text())
     assert config["include-component-in-tag"] is True
-    assert config["separate-pull-requests"] is True
+    assert config["separate-pull-requests"] is False
     assert set(config["packages"]) == set(PACKAGES)
     for path, (pypi_name, _, component) in PACKAGES.items():
         package = config["packages"][path]
