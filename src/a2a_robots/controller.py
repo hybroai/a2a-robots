@@ -9,12 +9,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import inspect
 import logging
 import threading
+from collections.abc import Mapping
 
 from a2a_adapter import UserFacingError
 
-from .backend import MotionOutcome, RobotBackend
+from .backend import HandState, MotionOutcome, RobotBackend
+from .frames import FrameCatalog, resolve_frames
 from .limits import SafetyLimits, resolve_limits
 from .planning import PathCheck
 from .skills import (
@@ -38,12 +41,22 @@ class SkillCancelled(Exception):
     """The motion was stopped by ``cancel`` for its own task."""
 
 
+def _check_accepts_tool(method: object, name: str) -> None:
+    params = inspect.signature(method).parameters  # type: ignore[arg-type]
+    tool_param = params.get("tool")
+    if tool_param is None or tool_param.kind is inspect.Parameter.POSITIONAL_ONLY:
+        raise ValueError(
+            f"{name} must accept explicit keyword argument 'tool' when supports_tool_selection=True"
+        )
+
+
 class RobotController:
     def __init__(
         self,
         backend: RobotBackend,
         limits: SafetyLimits | None = None,
         *,
+        frames: FrameCatalog | None = None,
         require_path_check: PathCheck = PathCheck.COLLISION,
     ) -> None:
         supported = backend.supported_skills
@@ -84,26 +97,48 @@ class RobotController:
                     "move_path requires PathCheck.COLLISION (or require_path_check=PathCheck.NONE)"
                 )
 
+        assert resolved.workspace is not None
+        if backend.supports_tool_selection:
+            _check_accepts_tool(backend.move_to, f"{type(backend).__name__}.move_to")
+            if Skill.MOVE_PATH in supported:
+                _check_accepts_tool(backend.move_path, f"{type(backend).__name__}.move_path")
+        ctrl_frames = backend.controller_frames()
+        resolved_frames = resolve_frames(
+            ctrl_frames,
+            frames,
+            base_frame=resolved.workspace.frame,
+            hands=backend.hands,
+            supports_tool_selection=backend.supports_tool_selection,
+        )
+
         self.backend = backend
         self.limits = resolved
+        self.frames = resolved_frames
+        # Drift detection compares live SafetyState.frames_revision only against
+        # the controller's own startup revision (never an adapter-only revision).
+        self._controller_frames_revision = ctrl_frames.revision if ctrl_frames is not None else None
         self.require_path_check = require_path_check
         self.backend.configure_limits(self.limits)
+        self.backend.configure_frames(self.frames)
 
         self._stop = threading.Event()
         self._busy_task: str | None = None
         self._stopping = 0
         self._worker: asyncio.Future[MotionOutcome] | None = None
         self._cancelled: set[str] = set()
-        # Target of each hand's last successful move. A backend stops within its
-        # settle tolerance, so the next step is measured from here instead of
-        # the observed pose. Cleared by anything that may leave the hand elsewhere.
-        self._commanded: dict[str, Pose] = {}
+        # (tool_name, target_pose_in_base_frame) of each hand's last successful move.
+        # A backend stops within its settle tolerance, so the next step is measured
+        # from here instead of the observed pose. Cleared by anything that may leave
+        # the hand elsewhere.
+        self._commanded: dict[str, tuple[str | None, Pose]] = {}
 
     async def run(self, request: SkillRequest, task_id: str | None) -> SkillResult:
         if request.skill not in self.backend.supported_skills:
             raise RequestError(f"skill {request.skill.value!r} is not supported by this robot")
         if request.skill is Skill.OBSERVE:
-            return await self._result(request.skill)
+            if request.frame is not None:
+                self._validate_work_frame(request.frame, "frame")
+            return await self._result(request.skill, frame=request.frame)
         if request.skill is Skill.STOP:
             await self.stop()
             return await self._result(request.skill)
@@ -148,19 +183,66 @@ class RobotController:
         finally:
             await asyncio.to_thread(self.backend.shutdown)
 
+    def _validate_work_frame(self, frame_name: str, label: str) -> None:
+        known = self.frames.known_work_frames()
+        if frame_name not in known:
+            if len(known) == 1:
+                raise RequestError(f'{label} must be "{self.frames.base_frame}"')
+            raise RequestError(
+                f"{label} {frame_name!r} is unknown; expected one of {sorted(known)}"
+            )
+
+    def _resolve_tool(
+        self,
+        hand: str,
+        requested_tool: str | None,
+        states: Mapping[str, HandState] | None = None,
+    ) -> str | None:
+        # When supports_tool_selection=False, tool_names(hand) has at most one
+        # startup-configured TCP, so requested_tool asserts that tool name
+        # without forwarding tool= to the backend.
+        hand_tools = self.frames.tool_names(hand)
+        if requested_tool is not None:
+            if not hand_tools:
+                raise RequestError(f"hand {hand!r} has no configured tool frames")
+            if requested_tool not in hand_tools:
+                raise RequestError(
+                    f"unknown tool {requested_tool!r} for hand {hand!r}; "
+                    f"expected one of {sorted(hand_tools)}"
+                )
+            return requested_tool
+        if states is not None and hand in states and states[hand].tool in hand_tools:
+            return states[hand].tool
+        return self.frames.active_tools.get(hand)
+
+    def _current_pose_for_tool(
+        self, hand: str, states: Mapping[str, HandState], target_tool: str | None
+    ) -> Pose:
+        if hand in self._commanded:
+            cmd_tool, cmd_pose = self._commanded[hand]
+            if cmd_tool is not None and target_tool is not None and cmd_tool != target_tool:
+                return self.frames.convert_tool_pose(hand, cmd_pose, cmd_tool, target_tool)
+            return cmd_pose
+        state = states[hand]
+        obs_tool = state.tool or self.frames.active_tools.get(hand)
+        if obs_tool is not None and target_tool is not None and obs_tool != target_tool:
+            return self.frames.convert_tool_pose(hand, state.pose, obs_tool, target_tool)
+        return state.pose
+
     async def _run_motion(self, request: SkillRequest, task_id: str | None) -> SkillResult:
-        workspace = self.limits.workspace
-        assert workspace is not None
+        assert request.hand is not None
         if request.skill in (Skill.OPEN, Skill.CLOSE) and (
             request.hand not in self.backend.gripper_hands
         ):
             raise RequestError(f"hand {request.hand!r} has no gripper")
-        if request.pose is not None and request.pose.frame != workspace.frame:
-            raise RequestError(f'pose.frame must be "{workspace.frame}"')
+        resolved_tool: str | None = None
+        if request.skill in (Skill.MOVE_TO, Skill.MOVE_PATH):
+            resolved_tool = self._resolve_tool(request.hand, request.tool)
+        if request.pose is not None:
+            self._validate_work_frame(request.pose.frame, "pose.frame")
         if request.waypoints is not None:
             for index, waypoint in enumerate(request.waypoints):
-                if waypoint.frame != workspace.frame:
-                    raise RequestError(f'waypoints[{index}].frame must be "{workspace.frame}"')
+                self._validate_work_frame(waypoint.frame, f"waypoints[{index}].frame")
 
         # No await between this check and claiming the flag, so it is atomic on the loop.
         if self._stopping:
@@ -183,8 +265,8 @@ class RobotController:
                     return await self._result(request.skill, FailureCode.SAFETY_STOPPED, detail)
                 # Only compare when the live state reports a revision. A backend
                 # may expose SafetyState for e-stop/mode without echoing the
-                # static config hash; treat missing limits_revision as "not
-                # reporting", not as drift.
+                # static config hash; treat missing limits_revision / frames_revision
+                # as "not reporting", not as drift.
                 if (
                     self.limits.revision is not None
                     and safety.limits_revision is not None
@@ -195,39 +277,73 @@ class RobotController:
                         FailureCode.SAFETY_STOPPED,
                         "controller safety configuration changed since startup; restart adapter",
                     )
+                if (
+                    self._controller_frames_revision is not None
+                    and safety.frames_revision is not None
+                    and safety.frames_revision != self._controller_frames_revision
+                ):
+                    return await self._result(
+                        request.skill,
+                        FailureCode.SAFETY_STOPPED,
+                        "controller frame configuration changed since startup; restart adapter",
+                    )
 
+            target_base: Pose | None = None
+            waypoints_base: tuple[Pose, ...] | None = None
             if request.skill is Skill.MOVE_TO:
-                assert request.hand is not None and request.pose is not None
+                assert request.pose is not None
+                target_base = self.frames.to_base(request.pose)
                 states = await asyncio.to_thread(self.backend.observe)
-                current = self._commanded.get(request.hand, states[request.hand].pose)
-                refusal = self.limits.check_move(current, request.pose)
+                resolved_tool = self._resolve_tool(request.hand, request.tool, states)
+                current = self._current_pose_for_tool(request.hand, states, resolved_tool)
+                refusal = self.limits.check_move(current, target_base)
                 if refusal is not None:
                     return await self._result(request.skill, *refusal, limits=True)
-                call = functools.partial(
-                    self.backend.move_to, request.hand, request.pose, self._stop
-                )
+                if self.backend.supports_tool_selection:
+                    call = functools.partial(
+                        self.backend.move_to,
+                        request.hand,
+                        target_base,
+                        self._stop,
+                        tool=resolved_tool,
+                    )
+                else:
+                    call = functools.partial(
+                        self.backend.move_to, request.hand, target_base, self._stop
+                    )
             elif request.skill is Skill.MOVE_PATH:
-                assert request.hand is not None and request.waypoints is not None
+                assert request.waypoints is not None
+                waypoints_base = tuple(self.frames.to_base(wp) for wp in request.waypoints)
                 states = await asyncio.to_thread(self.backend.observe)
-                current = self._commanded.get(request.hand, states[request.hand].pose)
-                refusal = self.limits.check_path(current, request.waypoints)
+                resolved_tool = self._resolve_tool(request.hand, request.tool, states)
+                current = self._current_pose_for_tool(request.hand, states, resolved_tool)
+                refusal = self.limits.check_path(current, waypoints_base)
                 if refusal is not None:
                     return await self._result(
                         request.skill, *refusal, limits=True, path_limits=True
                     )
-                call = functools.partial(
-                    self.backend.move_path,
-                    request.hand,
-                    request.waypoints,
-                    self._stop,
-                    blend_radius_m=request.blend_radius_m,
-                    speed_scale=request.speed_scale,
-                )
+                if self.backend.supports_tool_selection:
+                    call = functools.partial(
+                        self.backend.move_path,
+                        request.hand,
+                        waypoints_base,
+                        self._stop,
+                        blend_radius_m=request.blend_radius_m,
+                        speed_scale=request.speed_scale,
+                        tool=resolved_tool,
+                    )
+                else:
+                    call = functools.partial(
+                        self.backend.move_path,
+                        request.hand,
+                        waypoints_base,
+                        self._stop,
+                        blend_radius_m=request.blend_radius_m,
+                        speed_scale=request.speed_scale,
+                    )
             elif request.skill is Skill.OPEN:
-                assert request.hand is not None
                 call = functools.partial(self.backend.open, request.hand, self._stop)
             else:
-                assert request.hand is not None
                 call = functools.partial(self.backend.close, request.hand, self._stop)
 
             self._commanded.pop(request.hand, None)
@@ -244,10 +360,10 @@ class RobotController:
                 # Freeze at measured state so real actuators stop pushing into unmodeled contact.
                 await asyncio.to_thread(self.backend.hold)
             if outcome.failure_code is None and not self._stop.is_set():
-                if request.skill is Skill.MOVE_TO and request.pose is not None:
-                    self._commanded[request.hand] = request.pose
-                elif request.skill is Skill.MOVE_PATH and request.waypoints is not None:
-                    self._commanded[request.hand] = request.waypoints[-1]
+                if request.skill is Skill.MOVE_TO and target_base is not None:
+                    self._commanded[request.hand] = (resolved_tool, target_base)
+                elif request.skill is Skill.MOVE_PATH and waypoints_base is not None:
+                    self._commanded[request.hand] = (resolved_tool, waypoints_base[-1])
             return await self._result(request.skill, outcome.failure_code, outcome.detail)
         finally:
             self._busy_task = None
@@ -310,12 +426,23 @@ class RobotController:
         *,
         limits: bool = False,
         path_limits: bool = False,
+        frame: str | None = None,
     ) -> SkillResult:
         states = await asyncio.to_thread(self.backend.observe)
         safety = await asyncio.to_thread(self.backend.safety_state)
         limits_dict = self.limits.as_dict(path=path_limits) if limits else None
         if limits_dict == {}:
             limits_dict = None
+        final_pose: dict[str, dict[str, object]] = {}
+        tools_reported: dict[str, str] = {}
+        for hand, state in states.items():
+            pose = state.pose
+            hand_tool = state.tool or self.frames.active_tools.get(hand)
+            if frame is not None:
+                pose = self.frames.from_base(pose, frame)
+            final_pose[hand] = pose.to_dict()
+            if hand_tool is not None:
+                tools_reported[hand] = hand_tool
         configurations = {
             hand: s.configuration for hand, s in states.items() if s.configuration is not None
         }
@@ -324,9 +451,10 @@ class RobotController:
             success=failure_code is None,
             failure_code=failure_code,
             detail=detail,
-            final_pose={hand: s.pose.to_dict() for hand, s in states.items()},
+            final_pose=final_pose,
             contact={hand: dict(s.contact) for hand, s in states.items()},
             held={hand: s.held for hand, s in states.items()},
+            tool=tools_reported or None,
             configuration=configurations or None,
             limits=limits_dict,
             safety=safety.to_dict() if safety is not None else None,

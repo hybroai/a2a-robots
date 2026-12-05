@@ -7,6 +7,7 @@ import threading
 from collections.abc import Iterable, Mapping, Sequence
 
 from .backend import HandState, MotionOutcome, RobotBackend
+from .frames import FrameCatalog
 from .limits import ControllerLimits
 from .planning import PathCheck
 from .skills import FailureCode, Pose, SafetyState, Skill
@@ -27,6 +28,8 @@ class FakeBackend(RobotBackend):
         supports_move_path: bool = True,
         path_check: PathCheck = PathCheck.NONE,
         controller_limits: ControllerLimits | None = None,
+        controller_frames: FrameCatalog | None = None,
+        supports_tool_selection: bool = False,
         safety_state: SafetyState | None = None,
         configuration: Mapping[str, str] | None = None,
     ) -> None:
@@ -41,21 +44,32 @@ class FakeBackend(RobotBackend):
         self._supports_move_path = supports_move_path
         self._path_check = path_check
         self._controller_limits = controller_limits
+        self._controller_frames = controller_frames
+        self._supports_tool_selection = supports_tool_selection
         self.current_safety_state = safety_state
         configs = dict(configuration or {})
         unknown_config_hands = set(configs) - self._hands
         if unknown_config_hands:
             raise ValueError(f"unknown hand(s) in configuration: {sorted(unknown_config_hands)}")
+        self._active_tools: dict[str, str] = {}
+        if controller_frames is not None:
+            for hand in names:
+                if hand in controller_frames.active_tools:
+                    self._active_tools[hand] = controller_frames.active_tools[hand]
+                elif len(controller_frames.tools.get(hand, ())) == 1:
+                    self._active_tools[hand] = controller_frames.tools[hand][0].name
         self._lock = threading.Lock()
         self._state = {
             hand: HandState(
                 Pose(frame, (0.3, 0.2 * (i - 0.5), 0.1), _IDENTITY),
                 configuration=configs.get(hand),
+                tool=self._active_tools.get(hand),
             )
             for i, hand in enumerate(names)
         }
         self.hold_calls = 0
         self.shut_down = False
+        self.last_tool: str | None = None
 
     @property
     def hands(self) -> frozenset[str]:
@@ -75,17 +89,40 @@ class FakeBackend(RobotBackend):
     def controller_limits(self) -> ControllerLimits | None:
         return self._controller_limits
 
+    def controller_frames(self) -> FrameCatalog | None:
+        return self._controller_frames
+
+    @property
+    def supports_tool_selection(self) -> bool:
+        return self._supports_tool_selection
+
     def safety_state(self) -> SafetyState | None:
         return self.current_safety_state
 
     def observe(self) -> dict[str, HandState]:
         with self._lock:
             return {
-                h: HandState(s.pose, dict(s.contact), s.held, s.configuration)
+                h: HandState(s.pose, dict(s.contact), s.held, s.configuration, s.tool)
                 for h, s in self._state.items()
             }
 
-    def move_to(self, hand: str, target: Pose, stop: threading.Event) -> MotionOutcome:
+    def _activate_tool(self, hand: str, tool: str | None) -> None:
+        if tool is None or self._controller_frames is None:
+            return
+        with self._lock:
+            active = self._active_tools.get(hand)
+            if active is not None and tool != active:
+                self._state[hand].pose = self._controller_frames.convert_tool_pose(
+                    hand, self._state[hand].pose, active, tool
+                )
+            self._active_tools[hand] = tool
+            self._state[hand].tool = tool
+
+    def move_to(
+        self, hand: str, target: Pose, stop: threading.Event, *, tool: str | None = None
+    ) -> MotionOutcome:
+        self.last_tool = tool
+        self._activate_tool(hand, tool)
         return self._move_segment(hand, target, stop, step_time_s=self._step_time_s)
 
     def move_path(
@@ -96,12 +133,15 @@ class FakeBackend(RobotBackend):
         *,
         blend_radius_m: float = 0.0,
         speed_scale: float = 1.0,
+        tool: str | None = None,
     ) -> MotionOutcome:
         del blend_radius_m
         if not self._supports_move_path:
             raise NotImplementedError("move_path is disabled on this FakeBackend")
         if not waypoints:
             raise ValueError("waypoints must not be empty")
+        self.last_tool = tool
+        self._activate_tool(hand, tool)
         step_time_s = self._step_time_s / speed_scale
         for waypoint in waypoints:
             outcome = self._move_segment(hand, waypoint, stop, step_time_s=step_time_s)

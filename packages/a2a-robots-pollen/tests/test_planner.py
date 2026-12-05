@@ -5,7 +5,7 @@ import time
 import numpy as np
 import pytest
 
-from a2a_robots import BoxZone, FailureCode, PathCheck, Pose, SafetyLimits, Workspace
+from a2a_robots import BoxZone, FailureCode, PathCheck, Pose, SafetyLimits, ToolFrame, Workspace
 from a2a_robots.planning import JointTrajectory, PlanError, Planner
 from a2a_robots_pollen import (
     FakeReachySDK,
@@ -347,10 +347,10 @@ def test_singularity_check_inspects_bounded_interior_checkpoints():
     planner = Reachy2Planner({"right": reachy.r_arm}, min_singular_value=0.05)
     orig_sigma_min = planner._sigma_min
 
-    def sigma_with_interior_dip(arm, q_rad, *, eps=1e-4):
+    def sigma_with_interior_dip(arm, q_rad, tool_tf, *, eps=1e-4):
         if np.allclose(np.asarray(q_rad), np.asarray(interior), atol=1e-9):
             return 0.01
-        return orig_sigma_min(arm, q_rad, eps=eps)
+        return orig_sigma_min(arm, q_rad, tool_tf, eps=eps)
 
     planner._sigma_min = sigma_with_interior_dip  # type: ignore[method-assign]
     with pytest.raises(PlanError) as exc_info:
@@ -383,3 +383,22 @@ def test_singularity_jacobian_falls_back_to_backward_difference_at_upper_joint_l
     planner = Reachy2Planner({"right": reachy.r_arm}, min_singular_value=0.05)
     traj = planner.plan("right", dict(zip(joints, q0, strict=True)), target, 0.02)
     assert traj.points
+
+
+def test_custom_tool_frame_offsets_observe_and_move_in_pollen():
+    plain_backend = Reachy2Backend(FakeReachySDK(), realtime=False)
+    plain_pose = plain_backend.observe()["right"].pose
+
+    suction = ToolFrame("suction_cup", "right_end_effector", (0.0, 0.0, 0.05))
+    backend = Reachy2Backend(FakeReachySDK(), realtime=False, tools={"right": suction})
+    frames = backend.controller_frames()
+    assert frames.active_tools["right"] == "suction_cup"
+    assert frames.active_tools["left"] == "end_effector"
+
+    state = backend.observe()["right"]
+    assert state.tool == "suction_cup"
+    assert math.dist(state.pose.position, plain_pose.position) == pytest.approx(0.05, abs=1e-4)
+
+    target = _offset_pose(state.pose, dz=0.01)
+    assert backend.move_to("right", target, threading.Event()).failure_code is None
+    assert pose_error(backend.observe()["right"].pose, target)[0] <= 0.005

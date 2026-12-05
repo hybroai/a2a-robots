@@ -6,7 +6,7 @@ import mujoco
 import numpy as np
 import pytest
 
-from a2a_robots import BoxZone, FailureCode, PathCheck, Pose, SafetyLimits, Workspace
+from a2a_robots import BoxZone, FailureCode, PathCheck, Pose, SafetyLimits, ToolFrame, Workspace
 from a2a_robots.planning import JointTrajectory, PlanError, Planner
 from a2a_robots_sharpa import Chain, MujocoPlanner, SharpaMujocoBackend, load_model
 
@@ -273,3 +273,70 @@ def test_joint_limit_clipped_stall_near_singularity_reports_unreachable():
     with pytest.raises(PlanError) as exc_info:
         planner.plan("right", near_limit_and_singular, past_limit, 0.02)
     assert exc_info.value.failure_code is FailureCode.UNREACHABLE
+
+
+def test_tcp_jacobian_and_sigma_min_reflect_tool_offset():
+    m = model()
+    tool = ToolFrame("probe", "right_hand_C_MC", (0.05, -0.08, 0.40), _pitch_quat(0.5))
+    body_planner = MujocoPlanner(m, {"right": Chain("right_hand_C_MC", BASE)})
+    tcp_planner = MujocoPlanner(m, {"right": Chain("right_hand_C_MC", BASE, tool_frame=tool)})
+    body_chain = body_planner._chains["right"]
+    tcp_chain = tcp_planner._chains["right"]
+
+    q = np.array([0.0, 0.0, 0.0, 0.4, 0.7, -0.3])
+    body_planner._data.qpos[body_chain.qpos] = q
+    mujoco.mj_kinematics(m, body_planner._data)
+    mujoco.mj_comPos(m, body_planner._data)
+    tcp_planner._data.qpos[tcp_chain.qpos] = q
+    mujoco.mj_kinematics(m, tcp_planner._data)
+    mujoco.mj_comPos(m, tcp_planner._data)
+
+    jac_tcp = tcp_planner._jacobian(tcp_chain)
+    # Verify TCP Jacobian matches finite-differencing the TCP pose in world frame.
+    eps = 1e-6
+    p0, quat0 = tcp_planner._tcp_transform(tcp_chain)
+    p0_arr = np.asarray(p0, dtype=float)
+    quat0_arr = np.asarray(quat0, dtype=float)
+    jac_fd = np.zeros((6, 6))
+    for j in range(6):
+        q_step = q.copy()
+        q_step[j] += eps
+        tcp_planner._data.qpos[tcp_chain.qpos] = q_step
+        mujoco.mj_kinematics(m, tcp_planner._data)
+        mujoco.mj_comPos(m, tcp_planner._data)
+        p1, quat1 = tcp_planner._tcp_transform(tcp_chain)
+        jac_fd[:3, j] = (np.asarray(p1, dtype=float) - p0_arr) / eps
+        local_w = np.zeros(3)
+        world_w = np.zeros(3)
+        mujoco.mju_subQuat(local_w, np.asarray(quat1, dtype=float), quat0_arr)
+        mujoco.mju_rotVecQuat(world_w, local_w, quat0_arr)
+        jac_fd[3:6, j] = world_w / eps
+
+    assert np.allclose(jac_tcp, jac_fd, atol=1e-5)
+
+    tcp_planner._data.qpos[tcp_chain.qpos] = q
+    mujoco.mj_kinematics(m, tcp_planner._data)
+    mujoco.mj_comPos(m, tcp_planner._data)
+    sigma_body = body_planner._sigma_min(body_chain)
+    sigma_tcp = tcp_planner._sigma_min(tcp_chain)
+    assert sigma_tcp != pytest.approx(sigma_body, rel=1e-2)
+
+    # Also verify DLS IK with a non-identity translated+rotated tool converges cleanly.
+    q_start = start(m)
+    tcp_planner._data.qpos[tcp_chain.qpos] = np.array([q_start[j] for j in BASE])
+    mujoco.mj_kinematics(m, tcp_planner._data)
+    mujoco.mj_comPos(m, tcp_planner._data)
+    start_tcp = tcp_planner._tcp_pose(tcp_chain, "world")
+    target = Pose(
+        "world",
+        (start_tcp.position[0] + 0.02, start_tcp.position[1] - 0.01, start_tcp.position[2] + 0.02),
+        _pitch_quat(0.7),
+    )
+    traj = tcp_planner.plan("right", q_start, target, 0.02)
+    tcp_planner._data.qpos[tcp_chain.qpos] = traj.points[-1]
+    mujoco.mj_kinematics(m, tcp_planner._data)
+    mujoco.mj_comPos(m, tcp_planner._data)
+    reached = tcp_planner._tcp_pose(tcp_chain, "world")
+    assert reached.position == pytest.approx(target.position, abs=1e-4)
+    dot = abs(sum(a * b for a, b in zip(reached.orientation, target.orientation, strict=True)))
+    assert dot == pytest.approx(1.0, abs=1e-4)

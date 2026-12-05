@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import threading
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from threading import Event
 from typing import Any
 
@@ -13,12 +13,14 @@ import numpy as np
 
 from a2a_robots import (
     FailureCode,
+    FrameCatalog,
     HandState,
     MotionOutcome,
     PathCheck,
     Pose,
     RobotBackend,
     SafetyLimits,
+    ToolFrame,
 )
 from a2a_robots.planning import PlanError, Planner
 from a2a_robots_pollen.planner import (
@@ -26,6 +28,7 @@ from a2a_robots_pollen.planner import (
     hand_joints,
     matrix_to_pose,
     pose_error,
+    tool_frame_to_matrix,
 )
 
 HAND_ATTRS: dict[str, str] = {"left": "l_arm", "right": "r_arm"}
@@ -92,6 +95,7 @@ class Reachy2Backend(RobotBackend):
         startup_grace_s: float = 0.2,
         grasp_opening_tol_pct: float = 5.0,
         turn_on: bool = True,
+        tools: Mapping[str, ToolFrame] | None = None,
         planner: Planner | None = None,
     ) -> None:
         """``contact_stall_s`` is how long the gripper must stop closing short of its
@@ -106,7 +110,10 @@ class Reachy2Backend(RobotBackend):
         opening, so a lag lasting between the two durations that then catches up
         in empty air also reads as ``slipped``. ``grasp_opening_tol_pct`` is how
         far the measured opening may drift from the opening recorded at grasp
-        settle before ``held`` clears and ``hold`` stops re-commanding a squeeze."""
+        settle before ``held`` clears and ``hold`` stops re-commanding a squeeze.
+        When supplying a custom ``planner=`` alongside ``tools=``, configure the
+        planner with matching ``ToolFrame`` offsets so IK matches ``observe()``
+        and ``controller_frames()``."""
         if hasattr(reachy, "is_connected") and not reachy.is_connected():
             raise ConnectionError("Reachy SDK instance is not connected")
         if control_dt <= 0.0:
@@ -135,6 +142,10 @@ class Reachy2Backend(RobotBackend):
         configured_hands = tuple(hands)
         if not configured_hands:
             raise ValueError("at least one hand must be configured")
+        provided_tools = dict(tools or {})
+        unknown_tool_hands = set(provided_tools) - set(configured_hands)
+        if unknown_tool_hands:
+            raise ValueError(f"unknown hand(s) in tools: {sorted(unknown_tool_hands)}")
 
         arms: dict[str, Any] = {}
         for hand in configured_hands:
@@ -173,6 +184,13 @@ class Reachy2Backend(RobotBackend):
         self._lock = threading.Lock()
         self._closed_hands: set[str] = set()
         self._grasp_opening: dict[str, float] = {}
+        self._tools = {
+            hand: provided_tools.get(
+                hand, ToolFrame(name="end_effector", mount_frame=f"{hand}_end_effector")
+            )
+            for hand in configured_hands
+        }
+        self._tool_transforms = {hand: tool_frame_to_matrix(tf) for hand, tf in self._tools.items()}
         self._planner = planner or Reachy2Planner(
             arms,
             frame=frame,
@@ -181,6 +199,7 @@ class Reachy2Backend(RobotBackend):
             min_singular_value=min_singular_value,
             position_tolerance_m=position_tolerance_m,
             orientation_tolerance_rad=orientation_tolerance_rad,
+            tools=self._tools,
         )
 
     @property
@@ -190,6 +209,14 @@ class Reachy2Backend(RobotBackend):
     @property
     def path_check(self) -> PathCheck:
         return self._planner.path_check
+
+    def controller_frames(self) -> FrameCatalog:
+        return FrameCatalog(
+            base_frame=self._frame,
+            tools={hand: (tf,) for hand, tf in self._tools.items()},
+            active_tools={hand: tf.name for hand, tf in self._tools.items()},
+            source="controller",
+        )
 
     def configure_limits(self, limits: SafetyLimits) -> None:
         if hasattr(self._planner, "set_limits"):
@@ -223,7 +250,10 @@ class Reachy2Backend(RobotBackend):
         # forward_kinematics(None, degrees=False) reads cached degree values
         # (including the gripper in arm._actuators) without converting to radians.
         q_rad = self._read_arm_radians(hand)
-        matrix = np.asarray(arm.forward_kinematics(q_rad, degrees=False), dtype=np.float64)
+        matrix = (
+            np.asarray(arm.forward_kinematics(q_rad, degrees=False), dtype=np.float64)
+            @ self._tool_transforms[hand]
+        )
         return matrix_to_pose(matrix, self._frame)
 
     def _gripper_opening(self, hand: str) -> float:
@@ -258,7 +288,9 @@ class Reachy2Backend(RobotBackend):
             for hand in self._hands:
                 pose = self._hand_pose(hand)
                 held, contact = self._grasp_state(hand)
-                states[hand] = HandState(pose=pose, contact=contact, held=held)
+                states[hand] = HandState(
+                    pose=pose, contact=contact, held=held, tool=self._tools[hand].name
+                )
             return states
 
     def move_to(self, hand: str, target: Pose, stop: Event) -> MotionOutcome:

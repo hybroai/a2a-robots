@@ -17,19 +17,21 @@ from dataclasses import dataclass
 import mujoco
 import numpy as np
 
-from a2a_robots import FailureCode, PathCheck, Pose, SafetyLimits
+from a2a_robots import FailureCode, PathCheck, Pose, SafetyLimits, ToolFrame
+from a2a_robots.frames import compose_transform
 from a2a_robots.planning import JointTrajectory, PlanError, Planner, interpolate
 
 
 @dataclass(frozen=True, slots=True)
 class Chain:
-    """``joints`` move ``body``; ``move_to`` targets the pose of ``body``.
+    """``joints`` move ``body``; ``move_to`` targets the pose of ``body`` (or ``tool_frame`` TCP).
 
     Six joints reach any nearby pose; a seven-joint arm works too.
     """
 
     body: str
     joints: tuple[str, ...]
+    tool_frame: ToolFrame | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +45,8 @@ class _Chain:
     slide: np.ndarray
     max_speeds: np.ndarray
     geoms: frozenset[int]
+    tool_pos: tuple[float, float, float]
+    tool_quat: tuple[float, float, float, float]
 
 
 class MujocoPlanner(Planner):
@@ -127,7 +131,7 @@ class MujocoPlanner(Planner):
         mujoco.mj_kinematics(self._model, data)
         mujoco.mj_comPos(self._model, data)
         start_frame = waypoints[0].frame
-        prev_pose = self._body_pose(chain, start_frame)
+        prev_pose = self._tcp_pose(chain, start_frame)
         sigma_start = self._sigma_min(chain) if self._min_singular_value is not None else None
         escaped = (
             sigma_start is None
@@ -221,7 +225,7 @@ class MujocoPlanner(Planner):
                 names = ", ".join(sorted(self._name(g) for g in hit))
                 raise PlanError(FailureCode.COLLISION, f"the path collides with {names}")
             if self._limits is not None and self._limits.workspace is not None:
-                pose = self._body_pose(chain, self._limits.workspace.frame)
+                pose = self._tcp_pose(chain, self._limits.workspace.frame)
                 refusal = self._limits.check_pose(pose)
                 if refusal is not None:
                     raise PlanError(
@@ -279,7 +283,18 @@ class MujocoPlanner(Planner):
     def _jacobian(self, chain: _Chain) -> np.ndarray:
         jacp = np.zeros((3, self._model.nv))
         jacr = np.zeros((3, self._model.nv))
-        mujoco.mj_jacBody(self._model, self._data, jacp, jacr, chain.body)
+        if chain.tool_pos == (0.0, 0.0, 0.0):
+            mujoco.mj_jacBody(self._model, self._data, jacp, jacr, chain.body)
+        else:
+            tcp_pos, _ = self._tcp_transform(chain)
+            mujoco.mj_jac(
+                self._model,
+                self._data,
+                jacp,
+                jacr,
+                np.asarray(tcp_pos, dtype=float),
+                chain.body,
+            )
         return np.vstack((jacp, jacr))[:, chain.dofs]
 
     def _sigma_min(self, chain: _Chain) -> float:
@@ -305,19 +320,38 @@ class MujocoPlanner(Planner):
         orientation = tuple(float(v) for v in (quat if quat[0] >= 0 else -quat))
         return Pose(frame, position, orientation)
 
+    def _tcp_transform(
+        self, chain: _Chain
+    ) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
+        pos = tuple(float(v) for v in self._data.xpos[chain.body])
+        quat = self._data.xquat[chain.body]
+        ori = tuple(float(v) for v in (quat if quat[0] >= 0 else -quat))
+        if chain.tool_pos == (0.0, 0.0, 0.0) and chain.tool_quat == (1.0, 0.0, 0.0, 0.0):
+            return pos, ori  # type: ignore[return-value]
+        return compose_transform(pos, ori, chain.tool_pos, chain.tool_quat)  # type: ignore[arg-type]
+
+    def _tcp_pose(self, chain: _Chain, frame: str) -> Pose:
+        pos, ori = self._tcp_transform(chain)
+        return Pose(frame, pos, ori)
+
     def _solve(self, chain: _Chain, target: Pose) -> tuple[np.ndarray | None, float, bool]:
-        """Joint values that put the chain body at ``target`` (damped least squares)."""
+        """Joint values that put the chain TCP (or body) at ``target`` (damped least squares)."""
         m, data = self._model, self._data
         goal_pos = np.asarray(target.position, dtype=float)
         goal_quat = np.asarray(target.orientation, dtype=float)
+        local_rot_err = np.zeros(3)
         error = np.zeros(6)
         pos_err = math.inf
         clipped = False
         for _ in range(100):
             mujoco.mj_kinematics(m, data)
             mujoco.mj_comPos(m, data)
-            error[:3] = goal_pos - data.xpos[chain.body]
-            mujoco.mju_subQuat(error[3:], goal_quat, data.xquat[chain.body])
+            cur_pos, cur_quat = self._tcp_transform(chain)
+            cur_pos_arr = np.asarray(cur_pos, dtype=float)
+            cur_quat_arr = np.asarray(cur_quat, dtype=float)
+            error[:3] = goal_pos - cur_pos_arr
+            mujoco.mju_subQuat(local_rot_err, goal_quat, cur_quat_arr)
+            mujoco.mju_rotVecQuat(error[3:], local_rot_err, cur_quat_arr)
             pos_err = float(np.linalg.norm(error[:3]))
             if pos_err < 1e-5 and float(np.linalg.norm(error[3:])) < 1e-5:
                 return data.qpos[chain.qpos].copy(), pos_err, False
@@ -330,7 +364,8 @@ class MujocoPlanner(Planner):
             data.qpos[chain.qpos] = np.clip(proposed, chain.lower, chain.upper)
         mujoco.mj_kinematics(m, data)
         mujoco.mj_comPos(m, data)
-        pos_err = float(np.linalg.norm(goal_pos - data.xpos[chain.body]))
+        cur_pos, _ = self._tcp_transform(chain)
+        pos_err = float(np.linalg.norm(goal_pos - np.asarray(cur_pos, dtype=float)))
         return None, pos_err, clipped
 
     def _contacts(self, chain: _Chain, depth: float) -> set[int]:
@@ -363,6 +398,7 @@ class MujocoPlanner(Planner):
                 geoms.add(g)
         slide = m.jnt_type[joints] == mujoco.mjtJoint.mjJNT_SLIDE
         limited = m.jnt_limited[joints].astype(bool)
+        tool = chain.tool_frame
         return _Chain(
             joints=tuple(chain.joints),
             body=body,
@@ -373,6 +409,8 @@ class MujocoPlanner(Planner):
             slide=slide,
             max_speeds=np.where(slide, max_m, max_rad),
             geoms=frozenset(geoms),
+            tool_pos=tool.position if tool is not None else (0.0, 0.0, 0.0),
+            tool_quat=tool.orientation if tool is not None else (1.0, 0.0, 0.0, 0.0),
         )
 
 

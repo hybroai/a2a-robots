@@ -10,15 +10,19 @@ from a2a_adapter import to_a2a
 from helpers import make_limits, pose
 
 from a2a_robots import (
+    FRAMES_EXTENSION,
     SAFETY_LIMITS_EXTENSION,
     BoxZone,
     ControllerLimits,
     FakeBackend,
+    FrameCatalog,
     PathCheck,
     RobotAdapter,
     SafetyMode,
     SafetyPlane,
     SafetyState,
+    ToolFrame,
+    WorkFrame,
     Workspace,
 )
 
@@ -224,11 +228,20 @@ async def test_agent_card_lists_skills_with_examples_and_json_modes(client):
     for skill in skills.values():
         assert json.loads(skill["examples"][0])["skill"] == skill["id"]
         assert "Request:" in skill["description"] and "Response:" in skill["description"]
+    observe_examples = [json.loads(ex) for ex in skills["observe"]["examples"]]
+    assert any(ex["args"].get("frame") == "world" for ex in observe_examples)
+    # Bare robot with no configured tools/work frames must not invent nonexistent tool/frame names.
+    move_to_examples = [json.loads(ex) for ex in skills["move_to"]["examples"]]
+    assert all("tool" not in ex["args"] for ex in move_to_examples)
+    move_path_examples = [json.loads(ex) for ex in skills["move_path"]["examples"]]
+    assert all("tool" not in ex["args"] for ex in move_path_examples)
 
 
 async def test_agent_card_states_the_limits_in_an_extension(client):
     card = (await client.get("/.well-known/agent-card.json")).json()
-    (extension,) = card["capabilities"]["extensions"]
+    extensions = {ext["uri"]: ext for ext in card["capabilities"]["extensions"]}
+    assert card["capabilities"]["extensions"][0]["uri"] == SAFETY_LIMITS_EXTENSION
+    extension = extensions[SAFETY_LIMITS_EXTENSION]
 
     assert extension["uri"] == SAFETY_LIMITS_EXTENSION
     assert SAFETY_LIMITS_EXTENSION.endswith("/v2")
@@ -252,6 +265,17 @@ async def test_agent_card_states_the_limits_in_an_extension(client):
         "stop_timeout_s": 2.0,
     }
 
+    frames_ext = extensions[FRAMES_EXTENSION]
+    assert FRAMES_EXTENSION.endswith("/v1")
+    assert not frames_ext.get("required", False)
+    assert frames_ext["params"] == {
+        "source": "adapter",
+        "revision": None,
+        "base_frame": "world",
+        "work_frames": {},
+        "tools": {},
+    }
+
 
 async def test_agent_card_reflects_controller_limits_and_live_safety_state():
     ctrl = ControllerLimits(
@@ -261,12 +285,25 @@ async def test_agent_card_reflects_controller_limits_and_live_safety_state():
         max_speed_m_s=0.25,
         revision="rev-1",
     )
+    ctrl_frames = FrameCatalog(
+        base_frame="world",
+        work_frames=(WorkFrame("fixture_a", "world", (0.3, 0.0, 0.1)),),
+        tools={"right": (ToolFrame("suction_cup", "tool0", (0.0, 0.0, 0.145)),)},
+        active_tools={"right": "suction_cup"},
+        revision="frev-1",
+    )
     backend = FakeBackend(
         steps=5,
         step_time_s=0.001,
         path_check=PathCheck.COLLISION,
         controller_limits=ctrl,
-        safety_state=SafetyState(mode=SafetyMode.REDUCED, speed_scale=0.5, limits_revision="rev-1"),
+        controller_frames=ctrl_frames,
+        safety_state=SafetyState(
+            mode=SafetyMode.REDUCED,
+            speed_scale=0.5,
+            limits_revision="rev-1",
+            frames_revision="frev-1",
+        ),
     )
     # No adapter SafetyLimits needed when controller_limits() is provided; COLLISION passes default.
     app = to_a2a(RobotAdapter(backend, name="Industrial Cell"))
@@ -274,8 +311,8 @@ async def test_agent_card_reflects_controller_limits_and_live_safety_state():
         transport=httpx.ASGITransport(app=app), base_url="http://robot"
     ) as http:
         card = (await http.get("/.well-known/agent-card.json")).json()
-        (extension,) = card["capabilities"]["extensions"]
-        params = extension["params"]
+        extensions = {ext["uri"]: ext for ext in card["capabilities"]["extensions"]}
+        params = extensions[SAFETY_LIMITS_EXTENSION]["params"]
         assert params["source"] == "controller"
         assert params["path_check"] == "collision"
         assert params["revision"] == "rev-1"
@@ -284,12 +321,42 @@ async def test_agent_card_reflects_controller_limits_and_live_safety_state():
         assert params["keep_out_zones"][0]["name"] == "pillar"
         assert params["safety_planes"][0]["name"] == "door"
 
+        frames_params = extensions[FRAMES_EXTENSION]["params"]
+        assert frames_params["source"] == "controller"
+        assert frames_params["revision"] == "frev-1"
+        assert "fixture_a" in frames_params["work_frames"]
+        assert frames_params["tools"]["right"]["active"] == "suction_cup"
+        assert frames_params["tools"]["right"]["frames"]["suction_cup"]["position"] == [
+            0.0,
+            0.0,
+            0.145,
+        ]
+
+        # Skill examples use the robot's actual registered work frame and tool name.
+        card_skills = {s["id"]: s for s in card["skills"]}
+        assert any(
+            json.loads(ex)["args"].get("frame") == "fixture_a"
+            for ex in card_skills["observe"]["examples"]
+        )
+        assert any(
+            json.loads(ex)["args"].get("tool") == "suction_cup"
+            and json.loads(ex)["args"]["pose"]["frame"] == "fixture_a"
+            for ex in card_skills["move_to"]["examples"]
+        )
+        assert any(
+            json.loads(ex)["args"].get("tool") == "suction_cup"
+            and json.loads(ex)["args"]["waypoints"][0]["frame"] == "fixture_a"
+            for ex in card_skills["move_path"]["examples"]
+        )
+
         obs = result_of((await rpc(http, "message/send", message(data_part("observe"))))["result"])
         assert obs["safety"] == {
             "mode": "reduced",
             "speed_scale": 0.5,
             "limits_revision": "rev-1",
+            "frames_revision": "frev-1",
         }
+        assert obs["tool"] == {"right": "suction_cup"}
 
         path_res = result_of(
             (
@@ -300,7 +367,11 @@ async def test_agent_card_reflects_controller_limits_and_live_safety_state():
                         data_part(
                             "move_path",
                             hand="right",
-                            waypoints=[pose(0.4, 0.1, 0.2), pose(0.5, 0.1, 0.3)],
+                            tool="suction_cup",
+                            waypoints=[
+                                pose(0.1, 0.1, 0.1, frame="fixture_a"),
+                                pose(0.2, 0.1, 0.2, frame="fixture_a"),
+                            ],
                         )
                     ),
                 )
@@ -308,6 +379,18 @@ async def test_agent_card_reflects_controller_limits_and_live_safety_state():
         )
         assert path_res["success"] is True
         assert path_res["final_pose"]["right"]["position"] == pytest.approx([0.5, 0.1, 0.3])
+
+        obs_fixture = result_of(
+            (
+                await rpc(
+                    http,
+                    "message/send",
+                    message(data_part("observe", frame="fixture_a")),
+                )
+            )["result"]
+        )
+        assert obs_fixture["final_pose"]["right"]["frame"] == "fixture_a"
+        assert obs_fixture["final_pose"]["right"]["position"] == pytest.approx([0.2, 0.1, 0.2])
 
 
 async def test_unsupported_move_path_is_omitted_from_card_and_rejected():

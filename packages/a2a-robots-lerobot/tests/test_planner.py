@@ -5,7 +5,7 @@ import time
 import numpy as np
 import pytest
 
-from a2a_robots import BoxZone, FailureCode, PathCheck, Pose, SafetyLimits, Workspace
+from a2a_robots import BoxZone, FailureCode, PathCheck, Pose, SafetyLimits, ToolFrame, Workspace
 from a2a_robots.planning import JointTrajectory, PlanError, Planner
 from a2a_robots_lerobot import (
     SO_ARM_JOINTS,
@@ -17,6 +17,7 @@ from a2a_robots_lerobot import (
     matrix_to_pose,
     pose_error,
     pose_to_matrix,
+    so101_arms,
 )
 
 
@@ -417,3 +418,24 @@ def test_singularity_check_inspects_bounded_interior_checkpoints():
     with pytest.raises(PlanError) as exc_info:
         planner.plan("right", start, target, 0.02)
     assert exc_info.value.failure_code is FailureCode.SINGULARITY
+
+
+def test_custom_tool_frame_offsets_observe_and_move_in_lerobot():
+    robot_plain = FakeLeRobot(bimanual=False, dof=5)
+    base_backend = LeRobotArmBackend(
+        robot_plain, robot_plain.arms, solvers=robot_plain.kinematics, realtime=False
+    )
+    plain_pose = base_backend.observe()["right"].pose
+
+    tip = ToolFrame("suction_tip", "gripper_frame_link", (0.0, 0.0, 0.05))
+    robot = FakeLeRobot(bimanual=False, dof=5)
+    arms_with_tip = so101_arms(tool_frame=tip)
+    backend = LeRobotArmBackend(robot, arms_with_tip, solvers=robot.kinematics, realtime=False)
+    assert backend.controller_frames().active_tools == {"right": "suction_tip"}
+    state = backend.observe()["right"]
+    assert state.tool == "suction_tip"
+    assert math.dist(state.pose.position, plain_pose.position) == pytest.approx(0.05, abs=1e-4)
+
+    target = _offset_pose(state.pose, dz=0.01)
+    assert backend.move_to("right", target, threading.Event()).failure_code is None
+    assert pose_error(backend.observe()["right"].pose, target)[0] <= 0.005

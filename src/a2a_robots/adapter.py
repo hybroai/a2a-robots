@@ -11,6 +11,7 @@ from google.protobuf import json_format, struct_pb2
 
 from .backend import RobotBackend
 from .controller import RobotController, SkillCancelled
+from .frames import FrameCatalog
 from .limits import SafetyLimits
 from .planning import PathCheck
 from .skills import RequestError, Skill, parse_request
@@ -35,6 +36,7 @@ _EXAMPLE_RESULT = (
 
 
 SAFETY_LIMITS_EXTENSION = "https://github.com/hybroai/a2a-robots/extensions/safety-limits/v2"
+FRAMES_EXTENSION = "https://github.com/hybroai/a2a-robots/extensions/frames/v1"
 
 
 def _skill(skill_id: str, description: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -52,22 +54,26 @@ def _skill(skill_id: str, description: str, args: dict[str, Any]) -> dict[str, A
 
 _SKILL_SPECS: dict[Skill, dict[str, Any]] = {
     Skill.OBSERVE: _skill(
-        "observe", "Read the pose, contact and held state of every hand. Always allowed.", {}
+        "observe",
+        "Read the pose, contact and held state of every hand. Always allowed. "
+        "Optional frame selects any registered work frame from the agent card's frames extension.",
+        {},
     ),
     Skill.MOVE_TO: _skill(
         "move_to",
-        "Move a hand to a pose. frame, units and orientation are required; "
-        "a move larger than the step limit, or a target outside the safe workspace, "
-        "is refused before anything moves. The limits are in the agent card's "
-        "safety-limits extension.",
+        "Move a hand to a pose in the base frame or a registered work frame. "
+        "frame, units and orientation are required; optional tool asserts or selects a "
+        "registered tool frame (TCP). A move larger than the step limit, or a target outside "
+        "the safe workspace, is refused before anything moves. Limits and frames are in the "
+        "agent card's safety-limits and frames extensions.",
         {"hand": "right", "pose": _EXAMPLE_POSE},
     ),
     Skill.MOVE_PATH: _skill(
         "move_path",
-        "Validate and execute a full sequence of Cartesian waypoints for a hand. "
-        "Every segment is checked for reach, singularities, configuration continuity, "
-        "workspace, and collision before anything moves; "
-        "blend_radius_m (>= 0) and speed_scale (0 < s <= 1) are optional.",
+        "Validate and execute a full sequence of Cartesian waypoints for a hand in the base "
+        "frame or registered work frames. Every segment is checked for reach, singularities, "
+        "configuration continuity, workspace, and collision before anything moves; "
+        "blend_radius_m (>= 0), speed_scale (0 < s <= 1), and tool are optional.",
         {
             "hand": "right",
             "waypoints": [_EXAMPLE_POSE, _EXAMPLE_POSE_2],
@@ -83,6 +89,42 @@ _SKILL_SPECS: dict[Skill, dict[str, Any]] = {
 }
 
 SKILLS = list(_SKILL_SPECS.values())
+
+
+def _instance_skill_spec(
+    skill: Skill, frames: FrameCatalog, hands: frozenset[str]
+) -> dict[str, Any]:
+    """Copy a base skill spec and attach instance-valid frame/tool examples."""
+    spec = dict(_SKILL_SPECS[skill])
+    examples = list(spec["examples"])
+    base_frame = frames.base_frame or "world"
+    example_hand = "right" if "right" in hands else (sorted(hands)[0] if hands else "right")
+    example_frame = frames.work_frames[0].name if frames.work_frames else base_frame
+    tool_hand = example_hand
+    example_tool = frames.active_tools.get(tool_hand)
+    if example_tool is None:
+        for h in sorted(frames.active_tools):
+            tool_hand = h
+            example_tool = frames.active_tools[h]
+            break
+
+    if skill is Skill.OBSERVE:
+        examples.append(json.dumps({"skill": "observe", "args": {"frame": example_frame}}))
+    elif skill is Skill.MOVE_TO and (frames.work_frames or example_tool is not None):
+        pose_ex = {**_EXAMPLE_POSE, "frame": example_frame}
+        args: dict[str, Any] = {"hand": tool_hand, "pose": pose_ex}
+        if example_tool is not None:
+            args["tool"] = example_tool
+        examples.append(json.dumps({"skill": "move_to", "args": args}))
+    elif skill is Skill.MOVE_PATH and (frames.work_frames or example_tool is not None):
+        pose_ex = {**_EXAMPLE_POSE, "frame": example_frame}
+        args = {"hand": tool_hand, "waypoints": [pose_ex]}
+        if example_tool is not None:
+            args["tool"] = example_tool
+        examples.append(json.dumps({"skill": "move_path", "args": args}))
+
+    spec["examples"] = examples
+    return spec
 
 
 def _limits_extension(limits: SafetyLimits, path_check: PathCheck) -> dict[str, Any]:
@@ -114,6 +156,18 @@ def _limits_extension(limits: SafetyLimits, path_check: PathCheck) -> dict[str, 
     }
 
 
+def _frames_extension(frames: FrameCatalog, supports_tool_selection: bool) -> dict[str, Any]:
+    """A data-only A2A extension that states the robot's work frames and tool frames (TCPs)."""
+    return {
+        "uri": FRAMES_EXTENSION,
+        "description": (
+            "Coordinate frames (work frames and per-hand tool frames / TCPs) known to this robot."
+        ),
+        "required": False,
+        "params": frames.to_dict(supports_tool_selection=supports_tool_selection),
+    }
+
+
 class RobotAdapter(BaseA2AAdapter):
     """Accepts ``{"skill": ..., "args": {...}}`` as a JSON text part or a data part.
 
@@ -126,11 +180,14 @@ class RobotAdapter(BaseA2AAdapter):
         backend: RobotBackend,
         limits: SafetyLimits | None = None,
         *,
+        frames: FrameCatalog | None = None,
         name: str = "Robot",
         description: str = "Task-level robot skills over A2A.",
         require_path_check: PathCheck = PathCheck.COLLISION,
     ) -> None:
-        self.controller = RobotController(backend, limits, require_path_check=require_path_check)
+        self.controller = RobotController(
+            backend, limits, frames=frames, require_path_check=require_path_check
+        )
         self._name = name
         self._description = description
 
@@ -166,12 +223,19 @@ class RobotAdapter(BaseA2AAdapter):
     def get_metadata(self) -> AdapterMetadata:
         backend = self.controller.backend
         supported = backend.supported_skills
-        skills = [spec for skill, spec in _SKILL_SPECS.items() if skill in supported]
+        skills = [
+            _instance_skill_spec(skill, self.controller.frames, backend.hands)
+            for skill in _SKILL_SPECS
+            if skill in supported
+        ]
         return AdapterMetadata(
             name=self._name,
             description=self._description,
             skills=skills,
-            extensions=[_limits_extension(self.controller.limits, backend.path_check)],
+            extensions=[
+                _limits_extension(self.controller.limits, backend.path_check),
+                _frames_extension(self.controller.frames, backend.supports_tool_selection),
+            ],
             input_modes=[JSON, "text/plain"],
             output_modes=[JSON, "text/plain"],
         )

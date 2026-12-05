@@ -2,10 +2,11 @@
 
 __version__ = "0.2.0"
 
-from .adapter import SAFETY_LIMITS_EXTENSION, RobotAdapter, serve_robot
+from .adapter import FRAMES_EXTENSION, SAFETY_LIMITS_EXTENSION, RobotAdapter, serve_robot
 from .backend import HandState, MotionOutcome, RobotBackend
 from .controller import RobotController, SkillCancelled, StopError
 from .fake import FakeBackend
+from .frames import FrameCatalog, ToolFrame, WorkFrame, resolve_frames
 from .limits import (
     BoxZone,
     ControllerLimits,
@@ -27,11 +28,13 @@ from .skills import (
 )
 
 __all__ = [
+    "FRAMES_EXTENSION",
     "SAFETY_LIMITS_EXTENSION",
     "BoxZone",
     "ControllerLimits",
     "FailureCode",
     "FakeBackend",
+    "FrameCatalog",
     "HandState",
     "MotionOutcome",
     "PathCheck",
@@ -49,8 +52,11 @@ __all__ = [
     "SkillRequest",
     "SkillResult",
     "StopError",
+    "ToolFrame",
+    "WorkFrame",
     "Workspace",
     "__version__",
+    "resolve_frames",
     "resolve_limits",
     "serve_robot",
 ]
