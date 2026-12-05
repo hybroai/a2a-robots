@@ -40,6 +40,8 @@ Every skill returns the same result, as JSON text and as an `application/json` d
  "final_pose": {"right": {...}}, "contact": {"right": {}}, "held": {"right": false}}
 ```
 
+Optional per-hand `configuration` labels (and `safety` / `limits` payloads) are included when provided by the backend.
+
 A skill that ran but did not succeed, or was refused before moving, is a completed A2A task with `success: false` and a `failure_code`, so the agent can observe and retry:
 
 | `failure_code` | Meaning |

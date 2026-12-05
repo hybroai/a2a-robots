@@ -306,6 +306,18 @@ def test_planner_rejects_singularity_allows_escape_and_bounds_fk_calls():
         0.02,
     )
     assert escape.points
+
+    # Re-commanding the current singular pose (zero motion) is allowed.
+    reachy.r_arm.inverse_kinematics = (  # type: ignore[method-assign]
+        lambda target_matrix, q0=None, degrees=True: list(singular_q)
+    )
+    noop = planner_wide.plan(
+        "right",
+        dict(zip(joints, singular_q, strict=True)),
+        singular_pose,
+        0.02,
+    )
+    assert noop.points
     reachy.r_arm.inverse_kinematics = orig_ik  # type: ignore[method-assign]
 
 

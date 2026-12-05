@@ -137,6 +137,7 @@ class MujocoPlanner(Planner):
 
         goals: list[np.ndarray] = []
         prev_q = q0.copy()
+        max_substep_travel = 0.0
         for index, waypoint in enumerate(waypoints):
             prefix = f"waypoint {index}: " if len(waypoints) > 1 else ""
             samples = _sample_segment(
@@ -178,13 +179,19 @@ class MujocoPlanner(Planner):
                             f"(joint step {hinge_delta:.3f} rad exceeds "
                             f"max_joint_delta_rad {self._max_joint_delta_rad})",
                         )
+                max_substep_travel = max(max_substep_travel, float(np.max(np.abs(solved - q0))))
                 if self._min_singular_value is not None and sigma_start is not None:
                     data.qpos[chain.qpos] = solved
                     mujoco.mj_kinematics(self._model, data)
                     mujoco.mj_comPos(self._model, data)
                     sigma = self._sigma_min(chain)
                     escaped = self._check_singularity(
-                        sigma, sigma_start, escaped, is_final_goal, prefix
+                        sigma,
+                        sigma_start,
+                        escaped,
+                        is_final_goal,
+                        prefix,
+                        require_improvement=max_substep_travel > 1e-4,
                     )
                 sample_q = solved
             goals.append(sample_q)
@@ -206,6 +213,7 @@ class MujocoPlanner(Planner):
             or self._min_singular_value is None
             or sigma_start >= self._min_singular_value
         )
+        traj_moved = any(float(np.max(np.abs(np.asarray(pt) - q0))) > 1e-4 for pt in points)
         for point_idx, point in enumerate(points):
             data.qpos[chain.qpos] = point
             hit = self._contacts(chain, depth=self._penetration) - touching
@@ -223,7 +231,12 @@ class MujocoPlanner(Planner):
                 mujoco.mj_comPos(self._model, data)
                 sigma = self._sigma_min(chain)
                 traj_escaped = self._check_singularity(
-                    sigma, sigma_start, traj_escaped, point_idx == len(points) - 1, ""
+                    sigma,
+                    sigma_start,
+                    traj_escaped,
+                    point_idx == len(points) - 1,
+                    "",
+                    require_improvement=traj_moved,
                 )
         return JointTrajectory(chain.joints, tuple(points), dt)
 
@@ -234,6 +247,8 @@ class MujocoPlanner(Planner):
         escaped: bool,
         is_final: bool,
         prefix: str,
+        *,
+        require_improvement: bool = True,
     ) -> bool:
         threshold = self._min_singular_value
         assert threshold is not None
@@ -253,7 +268,7 @@ class MujocoPlanner(Planner):
             )
         if sigma >= threshold:
             return True
-        if is_final and sigma <= sigma_start + 1e-6:
+        if is_final and require_improvement and sigma <= sigma_start + 1e-6:
             raise PlanError(
                 FailureCode.SINGULARITY,
                 f"{prefix}target remains near a kinematic singularity "

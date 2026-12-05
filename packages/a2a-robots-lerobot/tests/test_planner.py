@@ -314,6 +314,18 @@ def test_planner_rejects_near_singularity_and_allows_escape():
         0.02,
     )
     assert traj.points
+
+    # Re-commanding the current singular pose (zero motion) is allowed.
+    robot.kinematics["right"].inverse_kinematics = (  # type: ignore[method-assign]
+        lambda q0, target_matrix, **kw: list(straight_q)
+    )
+    noop = planner.plan(
+        "right",
+        dict(zip(spec.arm_joints, straight_q, strict=True)),
+        straight_pose,
+        0.02,
+    )
+    assert noop.points
     robot.kinematics["right"].inverse_kinematics = orig_ik  # type: ignore[method-assign]
 
 

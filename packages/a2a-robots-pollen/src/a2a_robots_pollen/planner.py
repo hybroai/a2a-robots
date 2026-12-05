@@ -271,6 +271,14 @@ class Reachy2Planner(Planner):
     ) -> None:
         threshold = self._min_singular_value
         assert threshold is not None
+        # Zero-motion no-ops (re-commanding the current singular pose) do not move
+        # joints or worsen conditioning; allow them while still refusing non-zero
+        # sideways moves that remain near a singularity.
+        if all(
+            max((abs(b - a) for a, b in zip(q0, pt, strict=True)), default=0.0) <= 1e-4
+            for pt in points
+        ):
+            return
         # Keep gRPC forward_kinematics RPC count bounded: sample evenly in joint
         # progress (at most 5 checkpoints, ~0.2 rad spacing, ending at the goal)
         # and evaluate q0 lazily only if any sample falls below threshold.

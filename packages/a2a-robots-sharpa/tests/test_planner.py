@@ -232,6 +232,17 @@ def test_escape_move_from_near_singularity_is_allowed_while_deepening_is_refused
     traj = planner.plan("right", near_singular, small_escape, 0.02)
     assert traj.points
 
+    # Re-commanding the current singular pose (zero motion) is allowed, while moving
+    # sideways along the singularity without improving conditioning is still refused.
+    same_pose = Pose("world", (0.0, 0.15, 0.0), _pitch_quat(1.54))
+    noop = planner.plan("right", near_singular, same_pose, 0.02)
+    assert noop.points
+
+    sideways = Pose("world", (0.02, 0.15, 0.0), _pitch_quat(1.54))
+    with pytest.raises(PlanError) as exc_info:
+        planner.plan("right", near_singular, sideways, 0.02)
+    assert exc_info.value.failure_code is FailureCode.SINGULARITY
+
 
 def test_large_hinge_jump_raises_configuration_change():
     m = model()

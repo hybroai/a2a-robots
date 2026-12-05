@@ -386,6 +386,14 @@ class LeRobotKinematicsPlanner(Planner):
     ) -> None:
         threshold = self._min_singular_value
         assert threshold is not None
+        # Zero-motion no-ops (re-commanding the current singular pose) do not move
+        # joints or worsen conditioning; allow them while still refusing non-zero
+        # sideways moves that remain near a singularity.
+        if all(
+            max((abs(b - a) for a, b in zip(q0, pt, strict=True)), default=0.0) <= 1e-4
+            for pt in points
+        ):
+            return
         # FK is in-process (Placo/Pinocchio), so sample densely (~0.05 rad
         # joint progress, capped at 24 checkpoints) while staying bounded on
         # slow/long trajectories. Discrete sampling can still step over
