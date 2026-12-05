@@ -63,7 +63,10 @@ class MujocoPlanner(Planner):
         """``max_speed_*`` cap slide and hinge joint speeds along the path.
         A contact deeper than ``penetration_m`` counts as a collision.
         ``max_joint_delta_rad`` rejects per-substep hinge jumps (configuration flips),
-        and ``min_singular_value`` rejects paths passing near kinematic singularities."""
+        and ``min_singular_value`` guards the smallest singular value of the 6xN
+        geometric Jacobian, which mixes linear (m/m or m/rad) and angular
+        (rad/rad) rows (default ``1e-2`` suits the unit-scale floating base near
+        Euler gimbal lock; pass ``None`` to disable)."""
         if max_joint_delta_rad is not None and max_joint_delta_rad <= 0.0:
             raise ValueError("max_joint_delta_rad must be positive")
         if min_singular_value is not None and min_singular_value <= 0.0:
@@ -146,10 +149,14 @@ class MujocoPlanner(Planner):
             for sample_idx, sample_pose in enumerate(samples):
                 is_final_goal = index == len(waypoints) - 1 and sample_idx == len(samples) - 1
                 data.qpos[chain.qpos] = sample_q
-                solved, pos_err = self._solve(chain, sample_pose)
+                solved, pos_err, clipped = self._solve(chain, sample_pose)
                 if solved is None:
+                    # Primary singularity detection runs on sigma_min along every
+                    # solved substep and trajectory point; only classify a DLS
+                    # stall as SINGULARITY when joints did not clip against limits.
                     if (
-                        self._min_singular_value is not None
+                        not clipped
+                        and self._min_singular_value is not None
                         and pos_err < 0.02
                         and self._sigma_min(chain) < self._min_singular_value
                     ):
@@ -283,13 +290,14 @@ class MujocoPlanner(Planner):
         orientation = tuple(float(v) for v in (quat if quat[0] >= 0 else -quat))
         return Pose(frame, position, orientation)
 
-    def _solve(self, chain: _Chain, target: Pose) -> tuple[np.ndarray | None, float]:
+    def _solve(self, chain: _Chain, target: Pose) -> tuple[np.ndarray | None, float, bool]:
         """Joint values that put the chain body at ``target`` (damped least squares)."""
         m, data = self._model, self._data
         goal_pos = np.asarray(target.position, dtype=float)
         goal_quat = np.asarray(target.orientation, dtype=float)
         error = np.zeros(6)
         pos_err = math.inf
+        clipped = False
         for _ in range(100):
             mujoco.mj_kinematics(m, data)
             mujoco.mj_comPos(m, data)
@@ -297,14 +305,18 @@ class MujocoPlanner(Planner):
             mujoco.mju_subQuat(error[3:], goal_quat, data.xquat[chain.body])
             pos_err = float(np.linalg.norm(error[:3]))
             if pos_err < 1e-5 and float(np.linalg.norm(error[3:])) < 1e-5:
-                return data.qpos[chain.qpos].copy(), pos_err
+                return data.qpos[chain.qpos].copy(), pos_err, False
             jac = self._jacobian(chain)
             step = jac.T @ np.linalg.solve(jac @ jac.T + 1e-6 * np.eye(6), error)
-            data.qpos[chain.qpos] = np.clip(data.qpos[chain.qpos] + step, chain.lower, chain.upper)
+            proposed = data.qpos[chain.qpos] + step
+            clipped = bool(
+                np.any(proposed < chain.lower - 1e-9) or np.any(proposed > chain.upper + 1e-9)
+            )
+            data.qpos[chain.qpos] = np.clip(proposed, chain.lower, chain.upper)
         mujoco.mj_kinematics(m, data)
         mujoco.mj_comPos(m, data)
         pos_err = float(np.linalg.norm(goal_pos - data.xpos[chain.body]))
-        return None, pos_err
+        return None, pos_err, clipped
 
     def _contacts(self, chain: _Chain, depth: float) -> set[int]:
         """Geoms outside the hand that it touches deeper than ``depth``."""

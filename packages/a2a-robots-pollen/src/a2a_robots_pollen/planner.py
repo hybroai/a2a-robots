@@ -9,7 +9,13 @@ from typing import Any
 import numpy as np
 
 from a2a_robots import FailureCode, PathCheck, Pose, SafetyLimits
-from a2a_robots.planning import JointTrajectory, PlanError, Planner, interpolate
+from a2a_robots.planning import (
+    JointTrajectory,
+    PlanError,
+    Planner,
+    interpolate,
+    sample_joint_progress_indices,
+)
 
 ARM_JOINTS: tuple[str, ...] = (
     "shoulder_pitch",
@@ -129,7 +135,12 @@ class Reachy2Planner(Planner):
         """``max_joint_delta_rad`` rejects IK solutions that jump farther than this
         on any joint from the start configuration. Adapter Cartesian step limits do
         not bound joint travel, so without this an elbow flip or wrist wrap for a
-        small pose step would stream a long arc with ``check_positions=False``."""
+        small pose step would stream a long arc with ``check_positions=False``.
+
+        ``min_singular_value`` guards the smallest singular value of the 6x7
+        finite-difference geometric Jacobian, which mixes translational (m/rad)
+        and rotational (rad/rad) rows and therefore scales with arm link length
+        (default ``1e-3`` for Reachy 2; pass ``None`` to disable)."""
         if max_speed_rad_s <= 0.0:
             raise ValueError("max_speed_rad_s must be positive")
         if max_joint_delta_rad <= 0.0:
@@ -261,9 +272,11 @@ class Reachy2Planner(Planner):
         threshold = self._min_singular_value
         assert threshold is not None
         # Keep gRPC forward_kinematics RPC count bounded: sample evenly in joint
-        # progress (at most 5 checkpoints including interior points and goal), and
-        # evaluate q0 lazily only if any sample falls below threshold.
-        sample_indices = _sample_singularity_indices(q0, points, max_samples=5, step_rad=0.2)
+        # progress (at most 5 checkpoints, ~0.2 rad spacing, ending at the goal)
+        # and evaluate q0 lazily only if any sample falls below threshold.
+        # Note: discrete sampling caps RPC latency at <=40 calls but can step
+        # over very narrow singular bands between checkpoints.
+        sample_indices = sample_joint_progress_indices(q0, points, max_samples=5, step_rad=0.2)
         sigmas = [self._sigma_min(arm, points[i]) for i in sample_indices]
         if all(s >= threshold for s in sigmas):
             return
@@ -293,47 +306,3 @@ class Reachy2Planner(Planner):
                         f"target remains near a kinematic singularity "
                         f"(min singular value {sigma:.4f} < {threshold})",
                     )
-
-
-def _sample_singularity_indices(
-    q0: Sequence[float],
-    points: Sequence[tuple[float, ...]],
-    *,
-    max_samples: int,
-    step_rad: float = 0.2,
-) -> list[int]:
-    """Select bounded trajectory indices spaced evenly in joint progress, ending at the goal."""
-    count = len(points)
-    if count <= 1:
-        return list(range(count))
-    goal = points[-1]
-    max_delta = max((abs(b - a) for a, b in zip(q0, goal, strict=True)), default=0.0)
-    desired = min(max_samples, max(2, math.ceil(max_delta / step_rad))) if max_delta > 0.0 else 1
-    if count <= desired:
-        return list(range(count))
-    targets = [k / desired for k in range(1, desired)]
-    if not targets:
-        return [count - 1]
-    dom = max(range(len(q0)), key=lambda i: abs(goal[i] - q0[i]))
-    span = goal[dom] - q0[dom]
-    indices: list[int] = []
-    cursor = 0
-    for frac in targets:
-        if cursor >= count - 1:
-            break
-        best_idx = cursor
-        best_err = math.inf
-        for idx in range(cursor, count - 1):
-            progress = (points[idx][dom] - q0[dom]) / span
-            err = abs(progress - frac)
-            if err < best_err:
-                best_err = err
-                best_idx = idx
-            elif progress > frac:
-                break
-        if not indices or best_idx != indices[-1]:
-            indices.append(best_idx)
-        cursor = best_idx + 1
-    if not indices or indices[-1] != count - 1:
-        indices.append(count - 1)
-    return indices

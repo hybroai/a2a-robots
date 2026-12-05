@@ -247,3 +247,18 @@ def test_large_hinge_jump_raises_configuration_change():
     with pytest.raises(PlanError) as exc_info:
         planner.plan("right", q0, target, 0.02)
     assert exc_info.value.failure_code is FailureCode.CONFIGURATION_CHANGE
+
+
+def test_joint_limit_clipped_stall_near_singularity_reports_unreachable():
+    """A target just beyond a joint limit must report UNREACHABLE even near gimbal lock."""
+    m = model()
+    planner = MujocoPlanner(m, {"right": Chain("right_hand_C_MC", BASE)}, min_singular_value=0.05)
+    near_limit_and_singular = start(m)
+    near_limit_and_singular["right_x_joint"] = 1.995  # right_x_joint range is [-2, 2]
+    near_limit_and_singular["right_pitch_joint"] = 1.54  # sigma_min < 0.05
+
+    # 1 cm beyond upper x limit (pos_err = 0.01 < 0.02), while near pitch=pi/2.
+    past_limit = Pose("world", (2.01, 0.15, 0.0), _pitch_quat(1.54))
+    with pytest.raises(PlanError) as exc_info:
+        planner.plan("right", near_limit_and_singular, past_limit, 0.02)
+    assert exc_info.value.failure_code is FailureCode.UNREACHABLE

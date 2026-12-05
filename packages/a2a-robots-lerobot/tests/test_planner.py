@@ -346,7 +346,7 @@ def test_singularity_jacobian_falls_back_to_backward_difference_at_upper_joint_l
 
 
 def test_singularity_check_inspects_bounded_interior_checkpoints():
-    from a2a_robots_lerobot.planner import _sample_singularity_indices
+    from a2a_robots.planning import sample_joint_progress_indices
 
     robot = FakeLeRobot(bimanual=False, dof=5)
     spec = robot.arms["right"]
@@ -383,11 +383,14 @@ def test_singularity_check_inspects_bounded_interior_checkpoints():
     fk_calls = 0
     traj = planner.plan("right", start, target, 0.02)
     assert traj.points
-    # Bounded to at most 8 samples * (1 + 5) = 48 extra FK calls even on >150-point paths.
-    assert fk_calls - baseline_fk_calls <= 48
+    # Bounded to at most 24 samples * (1 + 5) = 144 extra FK calls even on >150-point paths
+    # (dense ~0.05 rad local sampling, vs >900 calls without a cap).
+    assert fk_calls - baseline_fk_calls <= 144
 
-    sample_indices = _sample_singularity_indices(q0, dry_run.points, max_samples=8, step_rad=0.15)
-    assert 3 <= len(sample_indices) <= 8
+    sample_indices = sample_joint_progress_indices(
+        q0, dry_run.points, max_samples=24, step_rad=0.05
+    )
+    assert 10 <= len(sample_indices) <= 24
     interior = dry_run.points[sample_indices[0]]
     assert sample_indices[0] != len(dry_run.points) // 2
 

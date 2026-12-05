@@ -310,7 +310,7 @@ def test_planner_rejects_singularity_allows_escape_and_bounds_fk_calls():
 
 
 def test_singularity_check_inspects_bounded_interior_checkpoints():
-    from a2a_robots_pollen.planner import _sample_singularity_indices
+    from a2a_robots.planning import sample_joint_progress_indices
 
     reachy = FakeReachySDK()
     assert reachy.r_arm is not None
@@ -326,7 +326,7 @@ def test_singularity_check_inspects_bounded_interior_checkpoints():
     )
     planner_no_sing = Reachy2Planner({"right": reachy.r_arm}, min_singular_value=None)
     dry_run = planner_no_sing.plan("right", start, target, 0.02)
-    sample_indices = _sample_singularity_indices(q0, dry_run.points, max_samples=5, step_rad=0.2)
+    sample_indices = sample_joint_progress_indices(q0, dry_run.points, max_samples=5, step_rad=0.2)
     assert 3 <= len(sample_indices) <= 5
     # Pick an off-midpoint interior checkpoint (first quarter/fifth of joint travel).
     interior = dry_run.points[sample_indices[0]]
