@@ -228,6 +228,12 @@ async def test_agent_card_lists_skills_with_examples_and_json_modes(client):
     for skill in skills.values():
         assert json.loads(skill["examples"][0])["skill"] == skill["id"]
         assert "Request:" in skill["description"] and "Response:" in skill["description"]
+    observe_examples = [json.loads(ex) for ex in skills["observe"]["examples"]]
+    assert any("frame" in ex["args"] for ex in observe_examples)
+    move_to_examples = [json.loads(ex) for ex in skills["move_to"]["examples"]]
+    assert any("tool" in ex["args"] for ex in move_to_examples)
+    move_path_examples = [json.loads(ex) for ex in skills["move_path"]["examples"]]
+    assert any("tool" in ex["args"] for ex in move_path_examples)
 
 
 async def test_agent_card_states_the_limits_in_an_extension(client):

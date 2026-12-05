@@ -29,6 +29,12 @@ _EXAMPLE_POSE_2 = {
     "position": [0.40, -0.10, 0.20],
     "orientation": {"quaternion": [1, 0, 0, 0]},
 }
+_EXAMPLE_FIXTURE_POSE = {
+    "frame": "fixture_a",
+    "units": "m",
+    "position": [0.10, 0.05, 0.02],
+    "orientation": {"quaternion": [1, 0, 0, 0]},
+}
 _EXAMPLE_RESULT = (
     '{"skill": "%s", "success": true, "failure_code": null, "detail": null, '
     '"final_pose": {"right": {...}}, "contact": {"right": {...}}, "held": {"right": false}}'
@@ -39,14 +45,24 @@ SAFETY_LIMITS_EXTENSION = "https://github.com/hybroai/a2a-robots/extensions/safe
 FRAMES_EXTENSION = "https://github.com/hybroai/a2a-robots/extensions/frames/v1"
 
 
-def _skill(skill_id: str, description: str, args: dict[str, Any]) -> dict[str, Any]:
+def _skill(
+    skill_id: str,
+    description: str,
+    args: dict[str, Any],
+    *,
+    extra_examples: tuple[dict[str, Any], ...] = (),
+) -> dict[str, Any]:
     request = json.dumps({"skill": skill_id, "args": args})
+    examples = [
+        request,
+        *(json.dumps({"skill": skill_id, "args": extra}) for extra in extra_examples),
+    ]
     return {
         "id": skill_id,
         "name": skill_id,
         "description": f"{description} Request: {request} Response: {_EXAMPLE_RESULT % skill_id}",
         "tags": ["robot"],
-        "examples": [request],
+        "examples": examples,
         "input_modes": [JSON, "text/plain"],
         "output_modes": [JSON, "text/plain"],
     }
@@ -58,6 +74,7 @@ _SKILL_SPECS: dict[Skill, dict[str, Any]] = {
         "Read the pose, contact and held state of every hand. Always allowed. "
         "Optional frame selects any registered work frame from the agent card's frames extension.",
         {},
+        extra_examples=({"frame": "fixture_a"},),
     ),
     Skill.MOVE_TO: _skill(
         "move_to",
@@ -67,6 +84,7 @@ _SKILL_SPECS: dict[Skill, dict[str, Any]] = {
         "the safe workspace, is refused before anything moves. Limits and frames are in the "
         "agent card's safety-limits and frames extensions.",
         {"hand": "right", "pose": _EXAMPLE_POSE},
+        extra_examples=({"hand": "right", "pose": _EXAMPLE_FIXTURE_POSE, "tool": "default"},),
     ),
     Skill.MOVE_PATH: _skill(
         "move_path",
@@ -80,6 +98,9 @@ _SKILL_SPECS: dict[Skill, dict[str, Any]] = {
             "blend_radius_m": 0.01,
             "speed_scale": 1.0,
         },
+        extra_examples=(
+            {"hand": "right", "waypoints": [_EXAMPLE_FIXTURE_POSE], "tool": "default"},
+        ),
     ),
     Skill.OPEN: _skill("open", "Open a hand.", {"hand": "right"}),
     Skill.CLOSE: _skill(
