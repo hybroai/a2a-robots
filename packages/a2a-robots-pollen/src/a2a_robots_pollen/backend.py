@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import threading
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from threading import Event
 from typing import Any
 
@@ -13,12 +13,14 @@ import numpy as np
 
 from a2a_robots import (
     FailureCode,
+    FrameCatalog,
     HandState,
     MotionOutcome,
     PathCheck,
     Pose,
     RobotBackend,
     SafetyLimits,
+    ToolFrame,
 )
 from a2a_robots.planning import PlanError, Planner
 from a2a_robots_pollen.planner import (
@@ -26,6 +28,7 @@ from a2a_robots_pollen.planner import (
     hand_joints,
     matrix_to_pose,
     pose_error,
+    tool_frame_to_matrix,
 )
 
 HAND_ATTRS: dict[str, str] = {"left": "l_arm", "right": "r_arm"}
@@ -82,6 +85,7 @@ class Reachy2Backend(RobotBackend):
         orientation_tolerance_rad: float = 0.05,
         max_speed_rad_s: float = 0.25,
         max_joint_delta_rad: float = 1.0,
+        min_singular_value: float | None = 1e-3,
         closed_opening_pct: float = 2.0,
         open_opening_pct: float = 95.0,
         gripper_step_pct: float = 10.0,
@@ -91,6 +95,7 @@ class Reachy2Backend(RobotBackend):
         startup_grace_s: float = 0.2,
         grasp_opening_tol_pct: float = 5.0,
         turn_on: bool = True,
+        tools: Mapping[str, ToolFrame] | None = None,
         planner: Planner | None = None,
     ) -> None:
         """``contact_stall_s`` is how long the gripper must stop closing short of its
@@ -116,6 +121,8 @@ class Reachy2Backend(RobotBackend):
             raise ValueError("position_tolerance_m must be positive")
         if orientation_tolerance_rad <= 0.0:
             raise ValueError("orientation_tolerance_rad must be positive")
+        if min_singular_value is not None and min_singular_value <= 0.0:
+            raise ValueError("min_singular_value must be positive")
         if gripper_step_pct <= 0.0:
             raise ValueError("gripper_step_pct must be positive")
         if not (0.0 <= closed_opening_pct < open_opening_pct <= 100.0):
@@ -132,6 +139,10 @@ class Reachy2Backend(RobotBackend):
         configured_hands = tuple(hands)
         if not configured_hands:
             raise ValueError("at least one hand must be configured")
+        provided_tools = dict(tools or {})
+        unknown_tool_hands = set(provided_tools) - set(configured_hands)
+        if unknown_tool_hands:
+            raise ValueError(f"unknown hand(s) in tools: {sorted(unknown_tool_hands)}")
 
         arms: dict[str, Any] = {}
         for hand in configured_hands:
@@ -170,13 +181,22 @@ class Reachy2Backend(RobotBackend):
         self._lock = threading.Lock()
         self._closed_hands: set[str] = set()
         self._grasp_opening: dict[str, float] = {}
+        self._tools = {
+            hand: provided_tools.get(
+                hand, ToolFrame(name="end_effector", mount_frame=f"{hand}_end_effector")
+            )
+            for hand in configured_hands
+        }
+        self._tool_transforms = {hand: tool_frame_to_matrix(tf) for hand, tf in self._tools.items()}
         self._planner = planner or Reachy2Planner(
             arms,
             frame=frame,
             max_speed_rad_s=max_speed_rad_s,
             max_joint_delta_rad=max_joint_delta_rad,
+            min_singular_value=min_singular_value,
             position_tolerance_m=position_tolerance_m,
             orientation_tolerance_rad=orientation_tolerance_rad,
+            tools=self._tools,
         )
 
     @property
@@ -186,6 +206,14 @@ class Reachy2Backend(RobotBackend):
     @property
     def path_check(self) -> PathCheck:
         return self._planner.path_check
+
+    def controller_frames(self) -> FrameCatalog:
+        return FrameCatalog(
+            base_frame=self._frame,
+            tools={hand: (tf,) for hand, tf in self._tools.items()},
+            active_tools={hand: tf.name for hand, tf in self._tools.items()},
+            source="controller",
+        )
 
     def configure_limits(self, limits: SafetyLimits) -> None:
         if hasattr(self._planner, "set_limits"):
@@ -219,7 +247,10 @@ class Reachy2Backend(RobotBackend):
         # forward_kinematics(None, degrees=False) reads cached degree values
         # (including the gripper in arm._actuators) without converting to radians.
         q_rad = self._read_arm_radians(hand)
-        matrix = np.asarray(arm.forward_kinematics(q_rad, degrees=False), dtype=np.float64)
+        matrix = (
+            np.asarray(arm.forward_kinematics(q_rad, degrees=False), dtype=np.float64)
+            @ self._tool_transforms[hand]
+        )
         return matrix_to_pose(matrix, self._frame)
 
     def _gripper_opening(self, hand: str) -> float:
@@ -254,7 +285,9 @@ class Reachy2Backend(RobotBackend):
             for hand in self._hands:
                 pose = self._hand_pose(hand)
                 held, contact = self._grasp_state(hand)
-                states[hand] = HandState(pose=pose, contact=contact, held=held)
+                states[hand] = HandState(
+                    pose=pose, contact=contact, held=held, tool=self._tools[hand].name
+                )
             return states
 
     def move_to(self, hand: str, target: Pose, stop: Event) -> MotionOutcome:
@@ -262,10 +295,10 @@ class Reachy2Backend(RobotBackend):
         with self._lock:
             q0 = self._read_arm_radians(hand)
             start = dict(zip(expected_joints, q0, strict=True))
-            try:
-                trajectory = self._planner.plan(hand, start, target, self._control_dt)
-            except PlanError as error:
-                return MotionOutcome(error.failure_code, error.detail)
+        try:
+            trajectory = self._planner.plan(hand, start, target, self._control_dt)
+        except PlanError as error:
+            return MotionOutcome(error.failure_code, error.detail)
 
         if tuple(trajectory.joints) != expected_joints:
             raise ValueError(

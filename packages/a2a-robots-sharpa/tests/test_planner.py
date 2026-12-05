@@ -187,3 +187,63 @@ def test_plan_checks_configured_keep_out_zone_along_intermediate_points():
         planner.plan("right", start(m), Pose("world", (0.02, 0.15, 0.0), IDENTITY), 0.02)
     assert exc_info.value.failure_code is FailureCode.OUT_OF_WORKSPACE
     assert "pillar" in exc_info.value.detail
+
+
+def _pitch_quat(angle: float) -> tuple[float, float, float, float]:
+    quat = np.zeros(4)
+    mujoco.mju_axisAngle2Quat(quat, np.array([0.0, 1.0, 0.0]), angle)
+    return tuple(float(v) for v in quat)  # type: ignore[return-value]
+
+
+def _yaw_quat(angle: float) -> tuple[float, float, float, float]:
+    quat = np.zeros(4)
+    mujoco.mju_axisAngle2Quat(quat, np.array([0.0, 0.0, 1.0]), angle)
+    return tuple(float(v) for v in quat)  # type: ignore[return-value]
+
+
+def test_plan_path_rejects_mid_segment_gimbal_lock_singularity():
+    """Start and goal are non-singular, but the path between them crosses pitch=pi/2."""
+    m = model()
+    planner = MujocoPlanner(m, {"right": Chain("right_hand_C_MC", BASE)}, min_singular_value=0.05)
+    q0 = start(m)
+    q0["right_pitch_joint"] = 1.0
+    # Target pitch=2.1 rad is non-singular on its own, but crosses pitch=pi/2 (~1.5708).
+    target = Pose("world", (0.0, 0.15, 0.0), _pitch_quat(2.1))
+    with pytest.raises(PlanError) as exc_info:
+        planner.plan_path("right", q0, [target], 0.02)
+    assert exc_info.value.failure_code is FailureCode.SINGULARITY
+
+
+def test_escape_move_from_near_singularity_is_allowed_while_deepening_is_refused():
+    m = model()
+    planner = MujocoPlanner(m, {"right": Chain("right_hand_C_MC", BASE)}, min_singular_value=0.05)
+    near_singular = start(m)
+    near_singular["right_pitch_joint"] = 1.54  # sigma_min ~ 0.022 < 0.05
+
+    # Moving deeper toward pi/2 (~1.5708) is refused.
+    deeper = Pose("world", (0.0, 0.15, 0.0), _pitch_quat(1.565))
+    with pytest.raises(PlanError) as exc_info:
+        planner.plan("right", near_singular, deeper, 0.02)
+    assert exc_info.value.failure_code is FailureCode.SINGULARITY
+
+    # Moving strictly away from the singularity is allowed, even in a small bounded step
+    # whose endpoint is still inside the threshold band.
+    small_escape = Pose("world", (0.0, 0.15, 0.0), _pitch_quat(1.52))
+    traj = planner.plan("right", near_singular, small_escape, 0.02)
+    assert traj.points
+
+
+def test_large_hinge_jump_raises_configuration_change():
+    m = model()
+    planner = MujocoPlanner(
+        m,
+        {"right": Chain("right_hand_C_MC", BASE)},
+        max_joint_delta_rad=0.2,
+        cartesian_check_step_rad=1.0,
+    )
+    q0 = start(m)
+    # Single sub-step requires a 0.5 rad hinge jump (> max_joint_delta_rad=0.2).
+    target = Pose("world", (0.0, 0.15, 0.0), _yaw_quat(0.5))
+    with pytest.raises(PlanError) as exc_info:
+        planner.plan("right", q0, target, 0.02)
+    assert exc_info.value.failure_code is FailureCode.CONFIGURATION_CHANGE

@@ -25,9 +25,9 @@ Requests are JSON, sent as a text part or a data part:
 
 | Skill | Args | Notes |
 | --- | --- | --- |
-| `observe` | none | Read only. Always allowed, even during motion. |
-| `move_to` | `hand`, `pose` | `frame`, `units` (`"m"`) and a unit quaternion are required. |
-| `move_path` | `hand`, `waypoints`, optional `blend_radius_m`, `speed_scale` | Advertised by backends that support full-path validation and execution. Every segment is validated for reach, safe zones, and collision before anything moves. |
+| `observe` | optional `frame` | Read only. Always allowed, even during motion. Optional `frame` transforms `final_pose` into any registered work frame. |
+| `move_to` | `hand`, `pose`, optional `tool` | `frame` (base frame or any registered work frame), `units` (`"m"`) and a unit quaternion are required. Optional `tool` asserts or selects a registered tool frame (TCP). |
+| `move_path` | `hand`, `waypoints`, optional `blend_radius_m`, `speed_scale`, `tool` | Advertised by backends that support full-path validation and execution. Every segment is validated for reach, singularities, configuration continuity, safe zones, and collision before anything moves. |
 | `open` | `hand` | Advertised when the robot has a gripper. |
 | `close` | `hand` | `held` reports whether something is now held. Advertised when the robot has a gripper. |
 | `stop` | none | Stops motion now and freezes every hand. Always allowed. |
@@ -48,17 +48,19 @@ A skill that ran but did not succeed, or was refused before moving, is a complet
 | `path_too_long` | `move_path` exceeds `max_waypoints` or `max_path_length_m`. Nothing moved; the result includes the path limits. |
 | `out_of_workspace` | Target pose, waypoint, or planned path exits the workspace box or violates a keep-out zone / safety plane. Nothing moved; the result includes the limits. |
 | `busy` | Another skill is running, the robot is stopping, or the last motion has not stopped. Nothing moved. |
-| `unreachable` | No kinematic/joint solution reaches the target (IK failed, joint limit, or excessive joint jump). Nothing moved. |
+| `unreachable` | No kinematic/joint solution reaches the target (IK failed or joint position limits exceeded). Nothing moved. |
+| `singularity` | Target pose or swept path passes too close to a kinematic singularity (e.g. wrist/elbow/shoulder alignment). Nothing moved; tilt or detour slightly around the singular region. |
+| `configuration_change` | IK reaches the target only by switching robot configuration branch (shoulder/elbow/wrist flip, axis turn wrap, or excessive joint jump). Nothing moved; choose an alternate approach/orientation or reposition via a neutral pose. |
 | `collision` | Planned path collides with the scene, fixtures, or robot self. Nothing moved. |
-| `safety_stopped` | Controller safety state blocked or halted motion (e-stop, protective stop, fault, or controller limit revision drift). Check `safety`. |
+| `safety_stopped` | Controller safety state blocked or halted motion (e-stop, protective stop, fault, or controller limit/frame revision drift). Check `safety`. |
 | `stopped` | `stop` was requested during the motion. |
 | `timeout` | The motion took longer than `skill_timeout_s` and was stopped. |
 | `not_settled` | The command finished its settle window without reaching pose or gripper tolerances; the robot is held at its current pose. |
 | `slipped` | The backend lost the grasp. |
 
-A malformed request (unknown or unsupported skill, unknown or gripperless hand, missing or extra fields, wrong units, a frame other than the workspace frame, or a non-unit quaternion) fails the A2A task with the reason, and nothing moves. A cancelled skill ends the task canceled; see Safety for when it ends failed instead.
+A malformed request (unknown or unsupported skill, unknown or gripperless hand, missing or extra fields, wrong units, an unknown frame or tool, or a non-unit quaternion) fails the A2A task with the reason, and nothing moves. A cancelled skill ends the task canceled; see Safety for when it ends failed instead.
 
-The agent card states the limits in a data-only [A2A extension](https://a2a-protocol.org/latest/topics/extensions/) under `capabilities.extensions`. It is not required, so clients need not activate it, and its URI is `a2a_robots.SAFETY_LIMITS_EXTENSION`:
+The agent card states the limits and coordinate frames in data-only [A2A extensions](https://a2a-protocol.org/latest/topics/extensions/) under `capabilities.extensions`. Neither is required, so clients need not activate them, and their URIs are `a2a_robots.SAFETY_LIMITS_EXTENSION` and `a2a_robots.FRAMES_EXTENSION`:
 
 ```json
 {"uri": "https://github.com/hybroai/a2a-robots/extensions/safety-limits/v2",
@@ -73,13 +75,36 @@ The agent card states the limits in a data-only [A2A extension](https://a2a-prot
    "skill_timeout_s": 10.0, "stop_timeout_s": 2.0}}
 ```
 
+```json
+{"uri": "https://github.com/hybroai/a2a-robots/extensions/frames/v1",
+ "required": false,
+ "params": {"source": "controller", "revision": null, "base_frame": "world",
+   "work_frames": {
+     "fixture_a": {"parent": "world", "position": [0.4, -0.2, 0.1],
+                   "orientation": {"quaternion": [1.0, 0.0, 0.0, 0.0]}}},
+   "tools": {
+     "right": {"active": "suction_cup", "supports_selection": false,
+               "frames": {"suction_cup": {"mount_frame": "tool0",
+                 "position": [0.0, 0.0, 0.145],
+                 "orientation": {"quaternion": [1.0, 0.0, 0.0, 0.0]}}}}}}}
+```
+
+## Tool and work frames
+
+Industrial cells routinely swap tooling and re-teach fixture frames from one cell to another. `a2a_robots.frames` models both cleanly using stdlib SE(3) math (`WorkFrame`, `ToolFrame`, `FrameCatalog`, `resolve_frames`):
+
+- **Work frames (`WorkFrame`):** Named rigid transforms `T_{parent -> work}` (resolving acyclically to `workspace.frame`, e.g. `world -> table -> fixture_a`). Pass any registered work frame in `pose.frame` / `waypoints[i].frame`, or call `observe` with `{"frame": "fixture_a"}`. `RobotController` transforms targets into `workspace.frame` before checking `SafetyLimits` and calling the backend; motion results always report `final_pose` in `workspace.frame`.
+- **Tool frames (`ToolFrame`):** Per-hand TCP transforms `T_{mount_frame -> tcp}` owned by the backend/controller (`RobotBackend.controller_frames()`). Adapter-supplied `FrameCatalog`s can add work frames and pin/assert expected controller tools (failing fast on mismatch), but cannot invent tool offsets unknown to the backend. Backends with multiple tools per hand opt in via `supports_tool_selection = True` and accept keyword-only `tool` on `move_to` / `move_path`.
+- **Drift guard:** Just like `limits_revision`, a controller reporting `FrameCatalog.revision` and a mismatched `SafetyState.frames_revision` refuses new motions with `safety_stopped`.
+- **Collision boundary:** Declaring a `ToolFrame` updates kinematic TCP targeting; for `PathCheck.COLLISION`, the tool's physical collision geometry must also be modeled in the planner/controller scene.
+
 ## Safety
 
 Limits come from the robot controller via `RobotBackend.controller_limits()` (`ControllerLimits`), from `SafetyLimits` passed to `RobotAdapter`, or merged from both (adapter physical bounds can narrow controller limits, never loosen them—looser bounds fail fast at startup):
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `workspace` | required (or from controller) | An axis-aligned box in metres, in one named frame. Every pose/waypoint must use this frame. |
+| `workspace` | required (or from controller) | An axis-aligned box in metres, in one named base frame. Work frames resolve into this frame before safety checks. |
 | `keep_out_zones` | `()` | Forbidden `BoxZone` regions inside the workspace. |
 | `safety_planes` | `()` | Half-space `SafetyPlane` constraints (`dot(normal, position) <= offset_m`). |
 | `reduced_speed_zones` | `()` | Optional `BoxZone` regions with a lower `max_speed_m_s`. Advertised from the controller; enforced by the robot controller / safety PLC (and reflected live via `SafetyState.speed_scale`). Host planners apply global `max_speed_*` only, not per-zone clamping. |
@@ -92,7 +117,7 @@ Limits come from the robot controller via `RobotBackend.controller_limits()` (`C
 
 - `RobotController` / `RobotAdapter` require `backend.path_check == PathCheck.COLLISION` by default (`require_path_check=PathCheck.COLLISION`). Backends without 3D scene collision checking (e.g. desk arms with `PathCheck.EE_WORKSPACE`, or `FakeBackend` with `PathCheck.NONE`) must opt out explicitly at startup, and the active `path_check` level is advertised in the agent card.
 - Unbounded steps (`max_step_m=None` / `max_step_rad=None`) and `move_path` require `PathCheck.COLLISION` (unless `require_path_check=PathCheck.NONE` for test doubles).
-- Live controller safety state (`SafetyState`: `normal`, `reduced`, `protective_stop`, `estop`, `fault`, plus optional `limits_revision`) is reported in `SkillResult.safety`. Blocking safety states refuse new motions with `safety_stopped`. A changed `limits_revision` (when both the startup `revision` and the live field are set) also refuses with `safety_stopped`. Mid-motion e-stop / protective stop is handled by the backend while it executes; the controller only re-checks `safety_state()` before the next skill.
+- Live controller safety state (`SafetyState`: `normal`, `reduced`, `protective_stop`, `estop`, `fault`, plus optional `limits_revision` / `frames_revision`) is reported in `SkillResult.safety`. Blocking safety states refuse new motions with `safety_stopped`. A changed `limits_revision` or `frames_revision` (when both the startup `revision` and the live field are set) also refuses with `safety_stopped`. Mid-motion e-stop / protective stop is handled by the backend while it executes; the controller only re-checks `safety_state()` before the next skill.
 - A move larger than `max_step_m` or `max_step_rad`, a path exceeding `max_waypoints` / `max_path_length_m`, or a pose/waypoint violating `workspace`, `keep_out_zones`, or `safety_planes` is refused before anything moves. Moves are never clamped.
 - A step is measured from the hand's last target when its last skill was a successful `move_to` or `move_path`, because a robot settles within a small tolerance of the target, not exactly on it. After anything else (a failed move, a stop, a timeout, a cancel, or `open`/`close` on that hand) it is measured from the observed pose.
 - If a motion finishes its settle window without converging (`not_settled`), the controller calls `hold()` so hardware actuators stop pushing against any unmodeled obstruction.

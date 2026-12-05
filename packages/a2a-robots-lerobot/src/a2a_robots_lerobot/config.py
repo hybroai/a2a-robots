@@ -9,6 +9,8 @@ from typing import Literal
 
 import numpy as np
 
+from a2a_robots import ToolFrame
+
 JointUnit = Literal["deg", "rad"]
 
 SO_ARM_JOINTS: tuple[str, ...] = (
@@ -51,6 +53,7 @@ class ArmSpec:
     joint_unit: JointUnit = "deg"
     urdf_path: str | Path | None = None
     target_frame_name: str = "gripper_frame_link"
+    tool_frame: ToolFrame | None = None
     base_transform: np.ndarray | Sequence[Sequence[float]] | None = None
     position_weight: float = 1.0
     orientation_weight: float = 0.01
@@ -118,12 +121,18 @@ class ArmSpec:
     def resolved_base_transform(self) -> np.ndarray:
         return _normalize_transform(self.base_transform)
 
+    def resolved_tool_frame(self) -> ToolFrame:
+        if self.tool_frame is not None:
+            return self.tool_frame
+        return ToolFrame(name=self.target_frame_name, mount_frame=self.target_frame_name)
+
 
 def so101_hand_spec(
     urdf_path: str | Path | None = None,
     *,
     prefix: str = "",
     target_frame_name: str = "gripper_frame_link",
+    tool_frame: ToolFrame | None = None,
     base_transform: np.ndarray | Sequence[Sequence[float]] | None = None,
     orientation_weight: float = 0.01,
     check_orientation: bool = False,
@@ -144,6 +153,7 @@ def so101_hand_spec(
         joint_unit="deg",
         urdf_path=urdf_path,
         target_frame_name=target_frame_name,
+        tool_frame=tool_frame,
         base_transform=base_transform,
         orientation_weight=orientation_weight,
         check_orientation=check_orientation,
@@ -155,6 +165,7 @@ def so101_arms(
     *,
     hand: str = "right",
     target_frame_name: str = "gripper_frame_link",
+    tool_frame: ToolFrame | None = None,
     base_transform: np.ndarray | Sequence[Sequence[float]] | None = None,
     check_orientation: bool = False,
 ) -> dict[str, ArmSpec]:
@@ -163,6 +174,7 @@ def so101_arms(
         hand: so101_hand_spec(
             urdf_path,
             target_frame_name=target_frame_name,
+            tool_frame=tool_frame,
             base_transform=base_transform,
             check_orientation=check_orientation,
         )
@@ -173,6 +185,8 @@ def bi_so_arms(
     urdf_path: str | Path | None = None,
     *,
     target_frame_name: str = "gripper_frame_link",
+    left_tool_frame: ToolFrame | None = None,
+    right_tool_frame: ToolFrame | None = None,
     left_base_transform: np.ndarray | Sequence[Sequence[float]] | None = None,
     right_base_transform: np.ndarray | Sequence[Sequence[float]] | None = None,
     check_orientation: bool = False,
@@ -193,6 +207,7 @@ def bi_so_arms(
             urdf_path,
             prefix="left_",
             target_frame_name=target_frame_name,
+            tool_frame=left_tool_frame,
             base_transform=left_tf,
             check_orientation=check_orientation,
         ),
@@ -200,6 +215,7 @@ def bi_so_arms(
             urdf_path,
             prefix="right_",
             target_frame_name=target_frame_name,
+            tool_frame=right_tool_frame,
             base_transform=right_tf,
             check_orientation=check_orientation,
         ),
@@ -211,6 +227,7 @@ def koch_arms(
     *,
     hand: str = "right",
     target_frame_name: str = "gripper_frame_link",
+    tool_frame: ToolFrame | None = None,
     base_transform: np.ndarray | Sequence[Sequence[float]] | None = None,
     check_orientation: bool = False,
 ) -> dict[str, ArmSpec]:
@@ -226,6 +243,7 @@ def koch_arms(
             joint_unit="deg",
             urdf_path=urdf_path,
             target_frame_name=target_frame_name,
+            tool_frame=tool_frame,
             base_transform=base_transform,
             orientation_weight=0.01,
             check_orientation=check_orientation,

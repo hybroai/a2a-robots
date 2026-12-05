@@ -9,6 +9,7 @@ from a2a_robots import (
     ControllerLimits,
     FailureCode,
     FakeBackend,
+    FrameCatalog,
     MotionOutcome,
     PathCheck,
     Pose,
@@ -20,6 +21,8 @@ from a2a_robots import (
     Skill,
     SkillCancelled,
     StopError,
+    ToolFrame,
+    WorkFrame,
     Workspace,
 )
 from a2a_robots.skills import parse_request
@@ -627,3 +630,151 @@ async def test_move_path_updates_commanded_pose_and_is_preemptible_by_stop():
     assert stopped.success is True
     assert path_res.failure_code is FailureCode.STOPPED
     assert slow_backend.hold_calls == 1
+
+
+async def test_configuration_is_reported_when_backend_sets_it_and_omitted_otherwise():
+    plain = make_controller()
+    obs_plain = (await plain.run(req("observe"), "t1")).to_dict()
+    assert "configuration" not in obs_plain
+
+    configured_backend = FakeBackend(
+        configuration={"right": "shoulder_right,elbow_up,wrist_noflip"}
+    )
+    configured = make_controller(configured_backend)
+    obs = (await configured.run(req("observe"), "t2")).to_dict()
+    assert obs["configuration"] == {"right": "shoulder_right,elbow_up,wrist_noflip"}
+
+
+@pytest.mark.parametrize("code", [FailureCode.SINGULARITY, FailureCode.CONFIGURATION_CHANGE])
+async def test_singularity_and_configuration_change_outcomes_are_reported(code):
+    class KinematicRefusalBackend(FakeBackend):
+        def move_to(self, hand, target, stop):
+            del hand, target, stop
+            return MotionOutcome(code, f"rejected due to {code.value}")
+
+    backend = KinematicRefusalBackend()
+    controller = make_controller(backend)
+    before = right_position(backend)
+    result = await controller.run(req("move_to", hand="right", pose=pose(0.31, 0.1, 0.1)), "t1")
+    assert result.success is False
+    assert result.failure_code is code
+    assert right_position(backend) == before
+
+
+async def test_work_frames_transform_moves_paths_safety_checks_and_observe():
+    # fixture_a is translated to (0.3, 0.1, 0.1) and rotated +90 deg around Z.
+    rot_z_90 = (0.7071067811865476, 0.0, 0.0, 0.7071067811865476)
+    frames = FrameCatalog(
+        work_frames=(WorkFrame("fixture_a", "world", (0.3, 0.1, 0.1), rot_z_90),),
+    )
+    limits = make_limits(
+        max_step_m=0.05,
+        max_step_rad=2.0,
+        keep_out_zones=(BoxZone("pillar", (0.29, 0.135, 0.08), (0.31, 0.145, 0.12)),),
+    )
+    backend = FakeBackend(steps=5, step_time_s=0.001, path_check=PathCheck.COLLISION)
+    controller = RobotController(backend, limits, frames=frames)
+
+    # In fixture_a, position (0.02, 0.0, 0.0) transforms to world (0.3, 0.12, 0.1).
+    target_in_fixture = pose(0.02, 0.0, 0.0, frame="fixture_a")
+    res = await controller.run(req("move_to", hand="right", pose=target_in_fixture), "t1")
+    assert res.success is True
+    assert right_position(backend) == pytest.approx((0.3, 0.12, 0.1), abs=1e-6)
+    assert res.final_pose["right"]["frame"] == "world"
+
+    # observe(frame="fixture_a") transforms world pose back into fixture_a.
+    obs_fixture = await controller.run(req("observe", frame="fixture_a"), "t2")
+    assert obs_fixture.success is True
+    assert obs_fixture.final_pose["right"]["frame"] == "fixture_a"
+    assert obs_fixture.final_pose["right"]["position"] == pytest.approx([0.02, 0.0, 0.0], abs=1e-6)
+
+    # In fixture_a, (0.04, 0, 0) maps to world (0.3, 0.14, 0.1) which enters keep-out zone "pillar".
+    blocked = await controller.run(
+        req("move_to", hand="right", pose=pose(0.04, 0.0, 0.0, frame="fixture_a")), "t3"
+    )
+    assert blocked.failure_code is FailureCode.OUT_OF_WORKSPACE
+    assert "pillar" in (blocked.detail or "")
+
+    # move_path with mixed frames (fixture_a -> world) works seamlessly.
+    mixed = await controller.run(
+        req(
+            "move_path",
+            hand="right",
+            waypoints=[pose(0.01, 0.0, 0.02, frame="fixture_a"), pose(0.32, 0.12, 0.12)],
+        ),
+        "t4",
+    )
+    assert mixed.success is True
+    assert right_position(backend) == pytest.approx((0.32, 0.12, 0.12), abs=1e-6)
+
+    # Unknown frame lists known frames on observe / move_to.
+    with pytest.raises(RequestError, match="fixture_a"):
+        await controller.run(req("observe", frame="unknown"), "t5")
+
+
+async def test_multi_tool_selection_tracks_tcp_steps_and_reports_active_tool():
+    tool_a = ToolFrame("cup_a", "tool0", (0.0, 0.0, 0.10))
+    tool_b = ToolFrame("cup_b", "tool0", (0.10, 0.0, 0.10))
+    ctrl_frames = FrameCatalog(
+        base_frame="world",
+        tools={"right": (tool_a, tool_b)},
+        active_tools={"right": "cup_a"},
+        revision="frames-1",
+    )
+    backend = FakeBackend(
+        steps=5,
+        step_time_s=0.001,
+        path_check=PathCheck.COLLISION,
+        controller_frames=ctrl_frames,
+        supports_tool_selection=True,
+        safety_state=SafetyState(mode=SafetyMode.NORMAL, frames_revision="frames-1"),
+    )
+    controller = RobotController(backend, make_limits(max_step_m=0.05))
+
+    # Right hand starts with cup_a at (0.3, 0.1, 0.1), so cup_b is at (0.4, 0.1, 0.1).
+    # Moving cup_b by +0.02 m in x -> target (0.42, 0.1, 0.1) is within max_step_m=0.05!
+    res = await controller.run(
+        req("move_to", hand="right", pose=pose(0.42, 0.1, 0.1), tool="cup_b"), "t1"
+    )
+    assert res.success is True
+    assert backend.last_tool == "cup_b"
+    assert res.tool == {"right": "cup_b"}
+    assert res.final_pose["right"]["position"] == pytest.approx([0.42, 0.1, 0.1], abs=1e-6)
+    # Underlying active tool cup_a moved to (0.32, 0.1, 0.1).
+    assert right_position(backend) == pytest.approx((0.32, 0.1, 0.1), abs=1e-6)
+
+    # Unknown tool fails with RequestError before moving.
+    with pytest.raises(RequestError, match="unknown tool"):
+        await controller.run(
+            req("move_to", hand="right", pose=pose(0.42, 0.1, 0.1), tool="weld_torch"), "t2"
+        )
+
+    # Missing frames_revision on live SafetyState is not treated as drift.
+    backend.current_safety_state = SafetyState(mode=SafetyMode.NORMAL)
+    assert (
+        await controller.run(
+            req("move_to", hand="right", pose=pose(0.33, 0.1, 0.1), tool="cup_a"), "t3"
+        )
+    ).success is True
+
+    # Changed frames_revision triggers SAFETY_STOPPED before motion; observe stays allowed.
+    backend.current_safety_state = SafetyState(mode=SafetyMode.NORMAL, frames_revision="frames-2")
+    drifted = await controller.run(
+        req("move_to", hand="right", pose=pose(0.34, 0.1, 0.1), tool="cup_a"), "t4"
+    )
+    assert drifted.failure_code is FailureCode.SAFETY_STOPPED
+    assert "frame configuration changed" in (drifted.detail or "")
+    assert (await controller.run(req("observe"), "t5")).success is True
+
+
+def test_supports_tool_selection_requires_tool_kwarg_at_startup():
+    class BadMultiToolBackend(FakeBackend):
+        @property
+        def supports_tool_selection(self) -> bool:
+            return True
+
+        def move_to(self, hand, target, stop):  # missing 'tool' kwarg
+            return super().move_to(hand, target, stop)
+
+    with pytest.raises(ValueError, match="must accept keyword argument 'tool'"):
+        RobotController(BadMultiToolBackend(), make_limits(), require_path_check=PathCheck.NONE)

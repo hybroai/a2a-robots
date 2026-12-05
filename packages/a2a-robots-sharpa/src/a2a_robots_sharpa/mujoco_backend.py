@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,6 +26,7 @@ import numpy as np
 
 from a2a_robots import (
     FailureCode,
+    FrameCatalog,
     HandState,
     MotionOutcome,
     PathCheck,
@@ -33,7 +34,9 @@ from a2a_robots import (
     RobotBackend,
     SafetyLimits,
     Skill,
+    ToolFrame,
 )
+from a2a_robots.frames import compose_transform
 from a2a_robots.planning import JointTrajectory, PlanError, Planner
 
 from .planner import Chain, MujocoPlanner
@@ -44,6 +47,7 @@ PALM = "palm"
 
 @dataclass(frozen=True, slots=True)
 class _Hand:
+    name: str
     palm_body: int
     base_joints: tuple[str, ...]
     base_qpos: np.ndarray
@@ -55,6 +59,7 @@ class _Hand:
     open_targets: np.ndarray
     close_targets: np.ndarray
     geom_part: dict[int, str]
+    tool: ToolFrame
 
 
 class SharpaMujocoBackend(RobotBackend):
@@ -70,12 +75,22 @@ class SharpaMujocoBackend(RobotBackend):
         position_tolerance_m: float = 0.002,
         orientation_tolerance_rad: float = 0.02,
         grasp_closure: float = 0.6,
+        max_joint_delta_rad: float | None = 1.0,
+        min_singular_value: float | None = 1e-2,
+        tools: Mapping[str, ToolFrame] | None = None,
         planner: Planner | None = None,
     ) -> None:
         """``realtime`` paces the simulation to wall-clock time; tests turn it off.
         ``grasp_closure`` is how far ``close`` bends the flexion joints, as a
-        fraction of their range. ``planner`` defaults to a ``MujocoPlanner`` on
-        the same model, which checks the path against the simulated scene."""
+        fraction of their range. ``tools`` optionally overrides each hand's TCP
+        offset relative to ``<hand>_hand_C_MC``. ``planner`` defaults to a
+        ``MujocoPlanner`` on the same model, which checks the path against the
+        simulated scene."""
+        hand_names = tuple(hands)
+        provided_tools = dict(tools or {})
+        unknown_tool_hands = set(provided_tools) - set(hand_names)
+        if unknown_tool_hands:
+            raise ValueError(f"unknown hand(s) in tools: {sorted(unknown_tool_hands)}")
         self._model = model
         self._data = mujoco.MjData(model)
         self._frame = frame
@@ -85,10 +100,22 @@ class SharpaMujocoBackend(RobotBackend):
         self._settle_steps = max(1, round(settle_time_s / self._control_dt))
         self._pos_tol = position_tolerance_m
         self._rot_tol = orientation_tolerance_rad
-        self._hands = {name: self._index_hand(name, grasp_closure) for name in hands}
+        self._hands = {
+            name: self._index_hand(
+                name,
+                grasp_closure,
+                provided_tools.get(name, ToolFrame(name="palm", mount_frame=f"{name}_hand_C_MC")),
+            )
+            for name in hand_names
+        }
         self._planner = planner or MujocoPlanner(
             model,
-            {name: Chain(f"{name}_hand_C_MC", h.base_joints) for name, h in self._hands.items()},
+            {
+                name: Chain(f"{name}_hand_C_MC", h.base_joints, tool_frame=h.tool)
+                for name, h in self._hands.items()
+            },
+            max_joint_delta_rad=max_joint_delta_rad,
+            min_singular_value=min_singular_value,
         )
         self._lock = threading.Lock()
         with self._lock:
@@ -109,6 +136,14 @@ class SharpaMujocoBackend(RobotBackend):
     @property
     def path_check(self) -> PathCheck:
         return self._planner.path_check
+
+    def controller_frames(self) -> FrameCatalog:
+        return FrameCatalog(
+            base_frame=self._frame,
+            tools={name: (h.tool,) for name, h in self._hands.items()},
+            active_tools={name: h.tool.name for name, h in self._hands.items()},
+            source="controller",
+        )
 
     def configure_limits(self, limits: SafetyLimits) -> None:
         if hasattr(self._planner, "set_limits"):
@@ -263,21 +298,30 @@ class SharpaMujocoBackend(RobotBackend):
 
     # Kinematics
 
+    def _tcp_pose(self, h: _Hand) -> Pose:
+        body_pos = tuple(float(v) for v in self._data.xpos[h.palm_body])
+        quat = self._data.xquat[h.palm_body]
+        body_ori = tuple(float(v) for v in (quat if quat[0] >= 0 else -quat))
+        if h.tool.position == (0.0, 0.0, 0.0) and h.tool.orientation == (1.0, 0.0, 0.0, 0.0):
+            return Pose(self._frame, body_pos, body_ori)
+        pos, ori = compose_transform(body_pos, body_ori, h.tool.position, h.tool.orientation)
+        return Pose(self._frame, pos, ori)
+
     def _pose_error(self, h: _Hand, target: Pose) -> tuple[float, float]:
-        pos_err = np.linalg.norm(np.asarray(target.position) - self._data.xpos[h.palm_body])
+        current = self._tcp_pose(h)
+        pos_err = np.linalg.norm(np.asarray(target.position) - np.asarray(current.position))
         rot = np.zeros(3)
         mujoco.mju_subQuat(
-            rot, np.asarray(target.orientation, dtype=float), self._data.xquat[h.palm_body]
+            rot,
+            np.asarray(target.orientation, dtype=float),
+            np.asarray(current.orientation, dtype=float),
         )
         return float(pos_err), float(np.linalg.norm(rot))
 
     # State
 
     def _state(self, h: _Hand) -> HandState:
-        position = tuple(float(v) for v in self._data.xpos[h.palm_body])
-        quat = self._data.xquat[h.palm_body]
-        orientation = tuple(float(v) for v in (quat if quat[0] >= 0 else -quat))
-        return HandState(Pose(self._frame, position, orientation), self._contact(h), self._held(h))
+        return HandState(self._tcp_pose(h), self._contact(h), self._held(h), tool=h.tool.name)
 
     def _contact(self, h: _Hand) -> dict[str, float]:
         """Normal force in newtons on each part of the hand from anything outside it."""
@@ -300,7 +344,7 @@ class SharpaMujocoBackend(RobotBackend):
 
     # Model indexing
 
-    def _index_hand(self, name: str, grasp_closure: float) -> _Hand:
+    def _index_hand(self, name: str, grasp_closure: float, tool: ToolFrame) -> _Hand:
         m = self._model
         base_joints = [_id(m, mujoco.mjtObj.mjOBJ_JOINT, f"{name}_{j}_joint") for j in BASE_JOINTS]
         palm = _id(m, mujoco.mjtObj.mjOBJ_BODY, f"{name}_hand_C_MC")
@@ -324,6 +368,7 @@ class SharpaMujocoBackend(RobotBackend):
             part = body.split("_")[1]
             geom_part[g] = PALM if part in ("hand", "root") else part
         return _Hand(
+            name=name,
             palm_body=palm,
             base_joints=tuple(m.joint(j).name for j in base_joints),
             base_qpos=m.jnt_qposadr[base_joints],
@@ -335,6 +380,7 @@ class SharpaMujocoBackend(RobotBackend):
             open_targets=open_targets,
             close_targets=close_targets,
             geom_part=geom_part,
+            tool=tool,
         )
 
 

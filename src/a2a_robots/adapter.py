@@ -11,6 +11,7 @@ from google.protobuf import json_format, struct_pb2
 
 from .backend import RobotBackend
 from .controller import RobotController, SkillCancelled
+from .frames import FrameCatalog
 from .limits import SafetyLimits
 from .planning import PathCheck
 from .skills import RequestError, Skill, parse_request
@@ -35,6 +36,7 @@ _EXAMPLE_RESULT = (
 
 
 SAFETY_LIMITS_EXTENSION = "https://github.com/hybroai/a2a-robots/extensions/safety-limits/v2"
+FRAMES_EXTENSION = "https://github.com/hybroai/a2a-robots/extensions/frames/v1"
 
 
 def _skill(skill_id: str, description: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -52,21 +54,26 @@ def _skill(skill_id: str, description: str, args: dict[str, Any]) -> dict[str, A
 
 _SKILL_SPECS: dict[Skill, dict[str, Any]] = {
     Skill.OBSERVE: _skill(
-        "observe", "Read the pose, contact and held state of every hand. Always allowed.", {}
+        "observe",
+        "Read the pose, contact and held state of every hand. Always allowed. "
+        "Optional frame selects any registered work frame from the agent card's frames extension.",
+        {},
     ),
     Skill.MOVE_TO: _skill(
         "move_to",
-        "Move a hand to a pose. frame, units and orientation are required; "
-        "a move larger than the step limit, or a target outside the safe workspace, "
-        "is refused before anything moves. The limits are in the agent card's "
-        "safety-limits extension.",
+        "Move a hand to a pose in the base frame or a registered work frame. "
+        "frame, units and orientation are required; optional tool asserts or selects a "
+        "registered tool frame (TCP). A move larger than the step limit, or a target outside "
+        "the safe workspace, is refused before anything moves. Limits and frames are in the "
+        "agent card's safety-limits and frames extensions.",
         {"hand": "right", "pose": _EXAMPLE_POSE},
     ),
     Skill.MOVE_PATH: _skill(
         "move_path",
-        "Validate and execute a full sequence of Cartesian waypoints for a hand. "
-        "Every segment is checked for reach, workspace, and collision before anything moves; "
-        "blend_radius_m (>= 0) and speed_scale (0 < s <= 1) are optional.",
+        "Validate and execute a full sequence of Cartesian waypoints for a hand in the base "
+        "frame or registered work frames. Every segment is checked for reach, singularities, "
+        "configuration continuity, workspace, and collision before anything moves; "
+        "blend_radius_m (>= 0), speed_scale (0 < s <= 1), and tool are optional.",
         {
             "hand": "right",
             "waypoints": [_EXAMPLE_POSE, _EXAMPLE_POSE_2],
@@ -113,6 +120,18 @@ def _limits_extension(limits: SafetyLimits, path_check: PathCheck) -> dict[str, 
     }
 
 
+def _frames_extension(frames: FrameCatalog, supports_tool_selection: bool) -> dict[str, Any]:
+    """A data-only A2A extension that states the robot's work frames and tool frames (TCPs)."""
+    return {
+        "uri": FRAMES_EXTENSION,
+        "description": (
+            "Coordinate frames (work frames and per-hand tool frames / TCPs) known to this robot."
+        ),
+        "required": False,
+        "params": frames.to_dict(supports_tool_selection=supports_tool_selection),
+    }
+
+
 class RobotAdapter(BaseA2AAdapter):
     """Accepts ``{"skill": ..., "args": {...}}`` as a JSON text part or a data part.
 
@@ -125,11 +144,14 @@ class RobotAdapter(BaseA2AAdapter):
         backend: RobotBackend,
         limits: SafetyLimits | None = None,
         *,
+        frames: FrameCatalog | None = None,
         name: str = "Robot",
         description: str = "Task-level robot skills over A2A.",
         require_path_check: PathCheck = PathCheck.COLLISION,
     ) -> None:
-        self.controller = RobotController(backend, limits, require_path_check=require_path_check)
+        self.controller = RobotController(
+            backend, limits, frames=frames, require_path_check=require_path_check
+        )
         self._name = name
         self._description = description
 
@@ -170,7 +192,10 @@ class RobotAdapter(BaseA2AAdapter):
             name=self._name,
             description=self._description,
             skills=skills,
-            extensions=[_limits_extension(self.controller.limits, backend.path_check)],
+            extensions=[
+                _limits_extension(self.controller.limits, backend.path_check),
+                _frames_extension(self.controller.frames, backend.supports_tool_selection),
+            ],
             input_modes=[JSON, "text/plain"],
             output_modes=[JSON, "text/plain"],
         )

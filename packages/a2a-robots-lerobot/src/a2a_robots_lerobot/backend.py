@@ -14,6 +14,7 @@ import numpy as np
 
 from a2a_robots import (
     FailureCode,
+    FrameCatalog,
     HandState,
     MotionOutcome,
     PathCheck,
@@ -32,6 +33,7 @@ from .planner import (
     PlacoKinematics,
     matrix_to_pose,
     pose_error,
+    tool_frame_to_matrix,
 )
 
 
@@ -83,6 +85,7 @@ class LeRobotArmBackend(RobotBackend):
         orientation_tolerance_rad: float = 0.05,
         max_speed_rad_s: float = 0.25,
         max_joint_delta_rad: float = 1.0,
+        min_singular_value: float | None = 1e-3,
         min_gripper_steps: int = 5,
         contact_stall_s: float = 0.1,
         grasp_settle_s: float = 0.2,
@@ -108,6 +111,8 @@ class LeRobotArmBackend(RobotBackend):
             raise ValueError("max_speed_rad_s must be positive")
         if max_joint_delta_rad <= 0.0:
             raise ValueError("max_joint_delta_rad must be positive")
+        if min_singular_value is not None and min_singular_value <= 0.0:
+            raise ValueError("min_singular_value must be positive")
         if contact_stall_s <= 0.0:
             raise ValueError("contact_stall_s must be positive")
         if grasp_settle_s <= contact_stall_s:
@@ -188,6 +193,7 @@ class LeRobotArmBackend(RobotBackend):
                 frame=frame,
                 max_speed_rad_s=max_speed_rad_s,
                 max_joint_delta_rad=max_joint_delta_rad,
+                min_singular_value=min_singular_value,
                 position_tolerance_m=position_tolerance_m,
                 orientation_tolerance_rad=orientation_tolerance_rad,
             )
@@ -196,6 +202,10 @@ class LeRobotArmBackend(RobotBackend):
 
         self._base_transforms = {
             hand: spec.resolved_base_transform() for hand, spec in self._specs.items()
+        }
+        self._tool_frames = {hand: spec.resolved_tool_frame() for hand, spec in self._specs.items()}
+        self._tool_transforms = {
+            hand: tool_frame_to_matrix(tf) for hand, tf in self._tool_frames.items()
         }
         self._action_keys = tuple(action_features)
         initial_obs = self._robot.get_observation()
@@ -248,6 +258,14 @@ class LeRobotArmBackend(RobotBackend):
     def path_check(self) -> PathCheck:
         return self._planner.path_check
 
+    def controller_frames(self) -> FrameCatalog:
+        return FrameCatalog(
+            base_frame=self._frame,
+            tools={hand: (tf,) for hand, tf in self._tool_frames.items()},
+            active_tools={hand: tf.name for hand, tf in self._tool_frames.items()},
+            source="controller",
+        )
+
     def configure_limits(self, limits: SafetyLimits) -> None:
         if hasattr(self._planner, "set_limits"):
             self._planner.set_limits(limits)
@@ -272,7 +290,9 @@ class LeRobotArmBackend(RobotBackend):
             return self._planner.forward_pose(hand, q_rad, self._frame)
         if self._fk_solvers is not None:
             local = np.asarray(self._fk_solvers[hand].forward_kinematics(q_rad), dtype=np.float64)
-            return matrix_to_pose(self._base_transforms[hand] @ local, self._frame)
+            return matrix_to_pose(
+                self._base_transforms[hand] @ local @ self._tool_transforms[hand], self._frame
+            )
         if hasattr(self._planner, "forward_pose"):
             return self._planner.forward_pose(hand, q_rad, self._frame)  # type: ignore[no-any-return]
         raise RuntimeError(
@@ -343,7 +363,9 @@ class LeRobotArmBackend(RobotBackend):
             for hand in self._hands:
                 pose = self._hand_pose_from_obs(hand, obs)
                 held, contact = self._grasp_state(hand, obs)
-                states[hand] = HandState(pose=pose, contact=contact, held=held)
+                states[hand] = HandState(
+                    pose=pose, contact=contact, held=held, tool=self._tool_frames[hand].name
+                )
             return states
 
     def move_to(self, hand: str, target: Pose, stop: Event) -> MotionOutcome:

@@ -67,7 +67,9 @@ Every `FailureCode` unambiguously tells the agent whether the robot moved and ho
 | `path_too_long` *(new)* | Pre-flight | **No** | `move_path` exceeds `max_waypoints` or `max_path_length_m`. Result includes path `limits`. | Split into multiple shorter `move_path` calls (or thin waypoints). |
 | `out_of_workspace` | Pre-flight | **No** | Target pose, waypoint, or swept trajectory exits `workspace` or violates a `keep_out_zone` / `safety_plane`. Result includes `limits`. | Re-target inside safe bounds. |
 | `busy` | Pre-flight | **No** | Another skill is running, robot is stopping, or previous motion thread has not finished. | Wait, `observe`, or `stop`. |
-| `unreachable` | Pre-flight | **No** | No kinematic/joint solution (IK failed, joint limits exceeded, joint jump > `max_joint_delta_rad`). | Choose a different pose or orientation. |
+| `unreachable` | Pre-flight | **No** | No kinematic/joint solution (IK failed or joint position limits exceeded). | Choose a different pose or orientation. |
+| `singularity` *(new)* | Pre-flight | **No** | Target pose or swept path passes too close to a kinematic singularity (low Jacobian singular value / wrist, elbow, or shoulder alignment). | Slightly tilt orientation or add an intermediate detour waypoint around the singular region. |
+| `configuration_change` *(new)* | Pre-flight | **No** | IK succeeds, but reaching the target or continuing along the path requires switching arm configuration branch (elbow/shoulder/wrist flip, turn wrap, or joint jump > `max_joint_delta_rad`). | Choose an alternate orientation/approach or reposition through a neutral pose. |
 | `collision` *(new)* | Pre-flight | **No** | Planned path collides with an obstacle, fixture, or robot self. | Re-route via intermediate waypoints. |
 | `safety_stopped` *(new)* | Pre-flight or Mid-motion | **Check `final_pose` & `safety`** | Safety controller refused or halted motion (e-stop, protective stop, light curtain, safety-config drift). | Stop retrying; inspect `safety` state / alert operator. |
 | `stopped` | Mid-motion | **Yes** | `stop` skill was requested during motion. | Inspect `final_pose`; safe to resume. |
@@ -87,6 +89,7 @@ flowchart TD
     PreCheck -- "Step / Path Budget" --> Budget["step_too_large / path_too_long"]
     PreCheck -- "Bounds / Zone" --> OOW["out_of_workspace"]
     PreCheck -- "IK / Joint Limits" --> Unreach["unreachable (nothing moved)"]
+    PreCheck -- "Singularity / Branch Flip" --> KinRefuse["singularity / configuration_change (nothing moved)"]
     PreCheck -- "Obstacle / Self" --> Coll["collision (nothing moved)"]
     PreCheck -- "Valid" --> Exec["Execute Motion"]
     Exec --> Outcome{"Execution Outcome"}
@@ -414,7 +417,7 @@ Validation rules in `parse_request`:
 ### 7.2 Pre-Flight Check & Execution Semantics
 
 In [`RobotController._run_motion`](../src/a2a_robots/controller.py#L93-L143):
-1. All `waypoints[i].frame` must equal `workspace.frame` (else `RequestError`).
+1. All `waypoints[i].frame` must be `workspace.frame` or a registered work frame (else `RequestError`), and are resolved into `workspace.frame` before limit checks.
 2. Check busy/stopping flags (`FailureCode.BUSY`) and live `safety_state()` (`FailureCode.SAFETY_STOPPED`).
 3. Run `limits.check_path(current, waypoints)`:
    - `len(waypoints) > limits.max_waypoints` → `FailureCode.PATH_TOO_LONG` (with path `limits` included).
@@ -422,7 +425,7 @@ In [`RobotController._run_motion`](../src/a2a_robots/controller.py#L93-L143):
    - If `limits.max_path_length_m is not None`, check total polyline chord length `current → w0 → ... → wn` → else `FailureCode.PATH_TOO_LONG` (with path `limits` included).
    - `max_step_m` / `max_step_rad` are **not** applied to `move_path` segments; safety is enforced by mandatory `PathCheck.COLLISION` validation.
 4. Call `backend.move_path(hand, waypoints, stop, blend_radius_m=..., speed_scale=...)`:
-   - **Atomic pre-validation requirement:** the backend/planner MUST validate reachability, joint limits, joint continuity, workspace/zone containment, and collision across **every segment** (`current → w0 → ... → wn`) before issuing any motion command to hardware. If segment `k` fails, nothing moves and the backend returns `MotionOutcome(FailureCode.UNREACHABLE | COLLISION | OUT_OF_WORKSPACE, detail=...)`.
+   - **Atomic pre-validation requirement:** the backend/planner MUST validate reachability, joint limits, singularity avoidance, configuration continuity, workspace/zone containment, and collision across **every segment** (`current → w0 → ... → wn`) before issuing any motion command to hardware. If segment `k` fails, nothing moves and the backend returns `MotionOutcome(FailureCode.UNREACHABLE | SINGULARITY | CONFIGURATION_CHANGE | COLLISION | OUT_OF_WORKSPACE, detail=...)`.
    - **Industrial execution:** send the entire validated path/program to the controller, then monitor controller status in a loop polling `stop` (e.g., 20–50 Hz). If `stop` is set, trigger controller motion abort immediately and return `MotionOutcome(FailureCode.STOPPED, ...)`.
    - **Streaming execution:** host-streaming backends call `Planner.plan_path(...)` to generate one combined smooth `JointTrajectory` (no stop-and-settle between interior waypoints) and stream it in a single `_run()` loop.
 5. If the outcome is `FailureCode.NOT_SETTLED`, `RobotController` calls `backend.hold()` before observing and returning.
@@ -519,3 +522,5 @@ Because `a2a-robots` is pre-1.0 (`0.1.2`), breaking changes bump `MINOR` (`0.2.0
 | 3 | Extension URI | Bump `SAFETY_LIMITS_EXTENSION` to `.../safety-limits/v2` once for `0.2.0` with all Phase 3 + Phase 4 fields. | Nullable `max_step_m` breaks `v1` clients; clean pre-1.0 break with zero `v2` churn. |
 | 4 | Gripper settle failures & `hold()` | Use `not_settled` across `move_to`, `move_path`, `open`, and `close`; call `backend.hold()` in `RobotController` on `not_settled`. | Keeps `timeout` strictly for `skill_timeout_s`; calling `hold()` stops real-hardware actuators from continuing to push into unmodeled contact. |
 | 5 | Path budget failure code | Add `path_too_long` returning `max_waypoints` and non-`None` `max_path_length_m` in `SkillResult.limits`. | Reusing `step_too_large` misleads agents into adding more waypoints rather than splitting the path. |
+| 6 | Singularities & robot configuration (`0.2.1`) | Split `singularity` and `configuration_change` out of `unreachable`, add optional `HandState.configuration` / `SkillResult.configuration`, and check Jacobian singular values + mid-segment continuity in planners (with escape-from-singularity support). | Distinguishes out-of-reach targets from singular paths (tilt/detour) and branch flips (alternate approach/reconfigure). |
+| 7 | Tool & work frames (`0.2.1`) | Add pure-stdlib `frames.py` (`WorkFrame`, `ToolFrame`, `FrameCatalog`, `resolve_frames`), `controller_frames()`, `FRAMES_EXTENSION` (`frames/v1`), `frames_revision` drift guard, optional `observe(frame=...)`, and optional `move_to`/`move_path(tool=...)`. | Keeps `safety-limits/v2` decoupled from cell frames; work frames resolve in `RobotController` while tool frames stay strictly backend/controller-owned. |

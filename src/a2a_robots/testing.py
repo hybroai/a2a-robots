@@ -25,6 +25,7 @@ import threading
 from collections.abc import Callable
 
 from .backend import MotionOutcome, RobotBackend
+from .frames import FrameCatalog
 from .limits import ControllerLimits
 from .planning import PathCheck
 from .skills import FailureCode, Pose, SafetyState, Skill
@@ -147,12 +148,20 @@ class BackendContract:
         assert isinstance(backend.path_check, PathCheck)
         ctrl_limits = backend.controller_limits()
         assert ctrl_limits is None or isinstance(ctrl_limits, ControllerLimits)
+        ctrl_frames = backend.controller_frames()
+        assert ctrl_frames is None or isinstance(ctrl_frames, FrameCatalog)
+        if ctrl_frames is not None:
+            assert ctrl_frames.base_frame == self.frame
+            assert set(ctrl_frames.tools) <= backend.hands
+            assert set(ctrl_frames.active_tools) <= backend.hands
+        assert isinstance(backend.supports_tool_selection, bool)
         safety = backend.safety_state()
         assert safety is None or isinstance(safety, SafetyState)
 
     def test_observe_reports_every_hand(self) -> None:
         backend = self._backend()
         assert backend.hands, "the backend has no hands"
+        ctrl_frames = backend.controller_frames()
         states = backend.observe()
         assert set(states) == set(backend.hands)
         for hand, state in states.items():
@@ -160,6 +169,12 @@ class BackendContract:
             norm = math.sqrt(sum(q * q for q in state.pose.orientation))
             assert abs(norm - 1) < 1e-3, f"{hand}: orientation is not a unit quaternion"
             assert isinstance(state.held, bool)
+            assert state.configuration is None or isinstance(state.configuration, str)
+            assert state.tool is None or isinstance(state.tool, str)
+            if ctrl_frames is not None and state.tool is not None and ctrl_frames.tool_names(hand):
+                assert state.tool in ctrl_frames.tool_names(hand), (
+                    f"{hand}: observed tool {state.tool!r} not in controller_frames()"
+                )
             assert all(isinstance(k, str) and v >= 0 for k, v in state.contact.items())
 
     def test_move_to_reaches_the_target(self) -> None:
@@ -196,6 +211,8 @@ class BackendContract:
         outcome = backend.move_path(hand, waypoints, threading.Event())
         assert outcome.failure_code in {
             FailureCode.UNREACHABLE,
+            FailureCode.SINGULARITY,
+            FailureCode.CONFIGURATION_CHANGE,
             FailureCode.COLLISION,
             FailureCode.OUT_OF_WORKSPACE,
         }, f"unexpected outcome for invalid path: {outcome}"
