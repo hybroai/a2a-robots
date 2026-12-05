@@ -345,31 +345,58 @@ def test_singularity_jacobian_falls_back_to_backward_difference_at_upper_joint_l
     assert traj.points
 
 
-def test_singularity_check_inspects_all_trajectory_points():
+def test_singularity_check_inspects_bounded_interior_checkpoints():
+    from a2a_robots_lerobot.planner import _sample_singularity_indices
+
     robot = FakeLeRobot(bimanual=False, dof=5)
     spec = robot.arms["right"]
     obs = robot.get_observation()
     q0 = [math.radians(obs[k]) for k in spec.resolved_observation_keys()]
+    goal_q = list(q0)
+    goal_q[0] += 0.8
     start = dict(zip(spec.arm_joints, q0, strict=True))
-    planner_no_sing = LeRobotKinematicsPlanner(robot.arms, solvers=robot.kinematics)
+
+    solver = robot.kinematics["right"]
+    orig_fk = solver.forward_kinematics
+    fk_calls = 0
+
+    def counting_fk(q_rad):
+        nonlocal fk_calls
+        fk_calls += 1
+        return orig_fk(q_rad)
+
+    planner_no_sing = LeRobotKinematicsPlanner(
+        robot.arms, solvers=robot.kinematics, min_singular_value=None
+    )
+    target = planner_no_sing.forward_pose("right", goal_q)
+    solver.inverse_kinematics = lambda q, target_matrix, **kw: list(goal_q)  # type: ignore[method-assign]
+    solver.forward_kinematics = counting_fk  # type: ignore[method-assign]
+
+    fk_calls = 0
+    dry_run = planner_no_sing.plan("right", start, target, 0.02)
+    baseline_fk_calls = fk_calls
+    assert len(dry_run.points) > 150
+
     planner = LeRobotKinematicsPlanner(
         robot.arms, solvers=robot.kinematics, min_singular_value=0.05
     )
-    start_pose = planner.forward_pose("right", q0)
-    target = _offset_pose(start_pose, dx=0.02, dz=0.01)
-    dry_run = planner_no_sing.plan("right", start, target, 0.02)
-    assert len(dry_run.points) >= 3
-    interior = dry_run.points[len(dry_run.points) // 2]
+    fk_calls = 0
+    traj = planner.plan("right", start, target, 0.02)
+    assert traj.points
+    # Bounded to at most 8 samples * (1 + 5) = 48 extra FK calls even on >150-point paths.
+    assert fk_calls - baseline_fk_calls <= 48
 
-    # Force a synthetic singularity dip at one interior point and verify the
-    # planner refuses it instead of only sampling sparse checkpoints.
+    sample_indices = _sample_singularity_indices(q0, dry_run.points, max_samples=8, step_rad=0.15)
+    assert 3 <= len(sample_indices) <= 8
+    interior = dry_run.points[sample_indices[0]]
+    assert sample_indices[0] != len(dry_run.points) // 2
+
     orig_sigma_min = planner._sigma_min
 
     def sigma_with_interior_dip(hand, q_rad, *, include_orientation, eps=1e-4):
         if np.allclose(np.asarray(q_rad), np.asarray(interior), atol=1e-9):
             return 0.01
-        sigma = orig_sigma_min(hand, q_rad, include_orientation=include_orientation, eps=eps)
-        return sigma
+        return orig_sigma_min(hand, q_rad, include_orientation=include_orientation, eps=eps)
 
     planner._sigma_min = sigma_with_interior_dip  # type: ignore[method-assign]
     with pytest.raises(PlanError) as exc_info:

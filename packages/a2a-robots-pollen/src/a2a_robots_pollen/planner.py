@@ -260,7 +260,11 @@ class Reachy2Planner(Planner):
     ) -> None:
         threshold = self._min_singular_value
         assert threshold is not None
-        sigmas = [self._sigma_min(arm, point) for point in points]
+        # Keep gRPC forward_kinematics RPC count bounded: sample evenly in joint
+        # progress (at most 5 checkpoints including interior points and goal), and
+        # evaluate q0 lazily only if any sample falls below threshold.
+        sample_indices = _sample_singularity_indices(q0, points, max_samples=5, step_rad=0.2)
+        sigmas = [self._sigma_min(arm, points[i]) for i in sample_indices]
         if all(s >= threshold for s in sigmas):
             return
         sigma_start = self._sigma_min(arm, q0)
@@ -289,3 +293,47 @@ class Reachy2Planner(Planner):
                         f"target remains near a kinematic singularity "
                         f"(min singular value {sigma:.4f} < {threshold})",
                     )
+
+
+def _sample_singularity_indices(
+    q0: Sequence[float],
+    points: Sequence[tuple[float, ...]],
+    *,
+    max_samples: int,
+    step_rad: float = 0.2,
+) -> list[int]:
+    """Select bounded trajectory indices spaced evenly in joint progress, ending at the goal."""
+    count = len(points)
+    if count <= 1:
+        return list(range(count))
+    goal = points[-1]
+    max_delta = max((abs(b - a) for a, b in zip(q0, goal, strict=True)), default=0.0)
+    desired = min(max_samples, max(2, math.ceil(max_delta / step_rad))) if max_delta > 0.0 else 1
+    if count <= desired:
+        return list(range(count))
+    targets = [k / desired for k in range(1, desired)]
+    if not targets:
+        return [count - 1]
+    dom = max(range(len(q0)), key=lambda i: abs(goal[i] - q0[i]))
+    span = goal[dom] - q0[dom]
+    indices: list[int] = []
+    cursor = 0
+    for frac in targets:
+        if cursor >= count - 1:
+            break
+        best_idx = cursor
+        best_err = math.inf
+        for idx in range(cursor, count - 1):
+            progress = (points[idx][dom] - q0[dom]) / span
+            err = abs(progress - frac)
+            if err < best_err:
+                best_err = err
+                best_idx = idx
+            elif progress > frac:
+                break
+        if not indices or best_idx != indices[-1]:
+            indices.append(best_idx)
+        cursor = best_idx + 1
+    if not indices or indices[-1] != count - 1:
+        indices.append(count - 1)
+    return indices
