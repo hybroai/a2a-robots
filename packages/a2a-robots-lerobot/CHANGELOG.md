@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.2.1](https://github.com/hybroai/a2a-robots/compare/a2a-robots-lerobot-v0.2.0...a2a-robots-lerobot-v0.2.1) (2026-12-05)
+
+
+### Features
+
+* add singularity and configuration_change failure codes and path checks ([#42](https://github.com/hybroai/a2a-robots/issues/42)) ([994e963](https://github.com/hybroai/a2a-robots/commit/994e963c93f7b4bc377745f409991d5ff2a9da4d))
+* add tool frames (TCP) and work frames support ([385c120](https://github.com/hybroai/a2a-robots/commit/385c1204ef52023ed62a42234c2dd172d9d842ee))
+* add tool frames (TCP) and work frames support ([3ca922b](https://github.com/hybroai/a2a-robots/commit/3ca922b66675132d035ca8720c14f7a830c19e2b))
+
+
+### Bug Fixes
+
+* **frames:** report live active tool on refusal, tighten tool signature check, and tailor card examples ([6dbbcbe](https://github.com/hybroai/a2a-robots/commit/6dbbcbe327a5d361f2b3710b1546acced5de719e))
+* **frames:** use TCP Jacobian in Sharpa planner, add frame/tool examples, and update package READMEs ([e7a0933](https://github.com/hybroai/a2a-robots/commit/e7a093302d8ea2a204c113b48e28df85c848f4a4))
+* **frames:** validate tool kwarg at startup, preserve adapter revision, and wire lerobot presets ([95219a6](https://github.com/hybroai/a2a-robots/commit/95219a6c9f2b33a6e9888ccd140b22990d33cda0))
+
 ## [0.2.0](https://github.com/hybroai/a2a-robots/compare/a2a-robots-lerobot-v0.1.2...a2a-robots-lerobot-v0.2.0) (2026-12-04)
 
 
